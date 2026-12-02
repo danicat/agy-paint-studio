@@ -1,7 +1,12 @@
 {
   "name": "agy-paint-studio",
   "displayName": "Paint Studio",
-  "version": "0.2.0",
-  "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement studio for Antigravity.",
-  "logo": "assets/logo.svg"
+  "version": "0.4.0",
+  "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement MCP App for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Paint Studio so I can sketch a wireframe",
+    "Open logo.png in Paint Studio for annotations",
+    "Create a 1024x1024 blank canvas in Paint Studio"
+  ]
 }

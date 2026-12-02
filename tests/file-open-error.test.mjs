@@ -147,20 +147,12 @@ function createMockDom() {
 
   const windowMock = {
     location: {
-      href: 'plugin://agy-paint-studio--studio-60746/?file=%2Ftmp%2Fmissing.png&conversationId=abc-123',
-      protocol: 'plugin:',
-      hostname: 'agy-paint-studio--studio-60746',
-      search: '?file=%2Ftmp%2Fmissing.png&conversationId=abc-123',
+      href: 'https://example.invalid/',
+      protocol: 'https:',
+      hostname: 'example.invalid',
+      search: '',
     },
-    history: {
-      replaceStateCalls: [],
-      replaceState(_state, _title, nextUrl) {
-        windowMock.history.replaceStateCalls.push(nextUrl);
-        const parsed = new URL(nextUrl);
-        windowMock.location.href = parsed.toString();
-        windowMock.location.search = parsed.search;
-      },
-    },
+    innerWidth: 500,
     addEventListener(type, fn) {
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
@@ -183,7 +175,7 @@ function createMockDom() {
   return { documentMock, windowMock, elementsById };
 }
 
-describe('File-open error parsing, URL cleanup, and 404 overlay', () => {
+describe('File-open error parsing, studio mode responsiveness, and 404 overlay', () => {
   let apiMod;
   let NotificationManager;
   let dom;
@@ -207,62 +199,29 @@ describe('File-open error parsing, URL cleanup, and 404 overlay', () => {
 
   test('parseApiErrorMessage extracts clean error strings from JSON and plain text', () => {
     const jsonErr = JSON.stringify({
-      error: 'File not found: "/Users/petruzalek/.gemini/antigravity/brain/123/scratch/logo.svg.png"',
+      error: 'File not found: "/Users/petruzalek/workspace/logo.svg.png"',
       statusCode: 404,
     });
     assert.equal(
       apiMod.parseApiErrorMessage(jsonErr, 404, 'Not Found'),
-      'File not found: "/Users/petruzalek/.gemini/antigravity/brain/123/scratch/logo.svg.png"'
+      'File not found: "/Users/petruzalek/workspace/logo.svg.png"'
     );
     assert.equal(apiMod.parseApiErrorMessage('Plain text failure', 500, 'Error'), 'Plain text failure');
     assert.equal(apiMod.parseApiErrorMessage('   ', 404, 'Not Found'), 'HTTP 404: Not Found');
   });
 
-  test('clearInitialFileParam removes file from getFullStudioUrl on plugin: and http: origins', () => {
-    const fullLink = dom.documentMock.createElement('a');
-    fullLink.id = 'btn-full-studio';
-    dom.documentMock.body.appendChild(fullLink);
-
-    // Start on plugin: origin
-    dom.windowMock.location = {
-      href: 'plugin://agy-paint-studio--studio-60746/?file=%2Ftmp%2Fmissing.png&conversationId=abc-123',
-      protocol: 'plugin:',
-      hostname: 'agy-paint-studio--studio-60746',
-      search: '?file=%2Ftmp%2Fmissing.png&conversationId=abc-123',
-    };
-    dom.windowMock.history.replaceStateCalls = [];
-
-    assert.ok(apiMod.getFullStudioUrl().includes('file='), 'file param should initially be in Full Mode URL');
-
-    apiMod.clearInitialFileParam();
-    assert.equal(
-      dom.windowMock.history.replaceStateCalls.length,
-      0,
-      'Must not call history.replaceState on plugin: origin'
-    );
-    assert.ok(
-      !apiMod.getFullStudioUrl().includes('file='),
-      'getFullStudioUrl must omit file param after clearInitialFileParam()'
-    );
-    assert.ok(!fullLink.href.includes('file='), '#btn-full-studio href must be updated');
-
-    // Now verify http: origin updates browser history cleanly
-    dom.windowMock.location = {
-      href: 'http://127.0.0.1:60746/?file=%2Ftmp%2Fmissing.png&mode=full&conversationId=abc-123',
-      protocol: 'http:',
-      hostname: '127.0.0.1',
-      search: '?file=%2Ftmp%2Fmissing.png&mode=full&conversationId=abc-123',
-    };
-    apiMod.clearInitialFileParam();
-    assert.equal(dom.windowMock.history.replaceStateCalls.length, 1);
-    assert.ok(!dom.windowMock.location.search.includes('file='));
+  test('getStudioMode adapts between compact side-pane preview and full layout', () => {
+    dom.windowMock.innerWidth = 480;
+    assert.equal(apiMod.getStudioMode(), 'preview');
+    dom.windowMock.innerWidth = 760;
+    assert.equal(apiMod.getStudioMode(), 'full');
   });
 
   test('NotificationManager.fileNotFound renders dedicated 404 card and invokes onOpenBlankCanvas once', () => {
     NotificationManager.info('Opening "logo.svg.png"...');
 
     let blankCount = 0;
-    const missingPath = '/Users/petruzalek/.gemini/antigravity/brain/bed364a2/scratch/logo.svg.png';
+    const missingPath = '/tmp/missing/logo.svg.png';
     NotificationManager.fileNotFound({
       displayName: 'logo.svg.png',
       filePath: missingPath,
@@ -289,7 +248,6 @@ describe('File-open error parsing, URL cleanup, and 404 overlay', () => {
     assert.equal(blankCount, 1);
     assert.equal(dom.documentMock.getElementById('file-not-found-overlay'), null);
 
-    // Re-open and verify Escape triggers onOpenBlankCanvas exactly once
     NotificationManager.fileNotFound({
       displayName: 'logo.svg.png',
       filePath: missingPath,

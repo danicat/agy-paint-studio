@@ -15,56 +15,17 @@
  */
 
 import { defineConfig } from 'vite';
+import { viteSingleFile } from 'vite-plugin-singlefile';
 
 export default defineConfig({
   root: '.',
-  base: '/',
+  plugins: [viteSingleFile()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,
     target: 'es2022',
     cssCodeSplit: false,
+    assetsInlineLimit: 100_000_000,
     modulePreload: false,
-    rollupOptions: {
-      output: {
-        format: 'iife',
-        inlineDynamicImports: true,
-        entryFileNames: 'app.js',
-        assetFileNames: (assetInfo) => {
-          if (assetInfo.name && assetInfo.name.endsWith('.css')) {
-            return 'styles.css';
-          }
-          return 'assets/[name][extname]';
-        }
-      }
-    }
   },
-  plugins: [
-    {
-      name: 'sidecar-classic-html',
-      transformIndexHtml: {
-        order: 'post',
-        handler(html) {
-          // Remove Vite's default module/crossorigin script and stylesheet tags
-          let cleaned = html
-            .replace(/<script\b[^>]*\bsrc=["']\/?(?:assets\/)?app\.js["'][^>]*><\/script>\s*/gi, '')
-            .replace(/<link\b[^>]*\bhref=["']\/?(?:assets\/)?(?:styles|index)\.css["'][^>]*>\s*/gi, '');
-
-          // Inject /styles.css and /preload.js in <head>
-          cleaned = cleaned.replace(
-            '<head>',
-            '<head>\n  <link rel="stylesheet" href="/styles.css">\n  <script src="/preload.js"></script>'
-          );
-
-          // Inject classic /app.js before </body>
-          cleaned = cleaned.replace(
-            '</body>',
-            '  <script src="/app.js"></script>\n</body>'
-          );
-
-          return cleaned;
-        }
-      }
-    }
-  ]
 });

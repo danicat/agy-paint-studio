@@ -16,551 +16,583 @@
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import sharp from 'sharp';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { createPaintStudioMcpServer, shouldQueryListRoots } from '../server/index.mjs';
+import { isBlockedSystemPath } from '../server/lib/storage.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
 
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-    srv.on('error', reject);
-  });
-}
+// Minimal valid 1x1 PNG binary
+const MINIMAL_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=',
+  'base64'
+);
 
-describe('SidecarApp UI Extension Endpoints & Security Integration Tests', () => {
+describe('SEP-2577 ListRoots Guard & Cross-Platform System Path Blocking', () => {
+  test('allows ListRoots before 2026-07-28 and skips on or after 2026-07-28', () => {
+    assert.equal(shouldQueryListRoots(''), true);
+    assert.equal(shouldQueryListRoots('2025-11-25'), true);
+    assert.equal(shouldQueryListRoots('2026-07-27'), true);
+    assert.equal(shouldQueryListRoots('2026-07-28'), false);
+    assert.equal(shouldQueryListRoots('2026-10-01'), false);
+  });
+
+  test('isBlockedSystemPath blocks POSIX, case-insensitive, credential, and Windows system paths', () => {
+    for (const blocked of [
+      '/',
+      '/etc',
+      '/ETC/passwd',
+      '/System/Library',
+      '/system/Library',
+      '/usr/bin',
+      path.join(os.homedir(), '.ssh'),
+      path.join(os.homedir(), '.aws', 'credentials'),
+      'C:\\',
+      'C:/',
+      'C:\\Windows',
+      'C:\\Windows\\System32\\drivers\\etc',
+      'c:/program files/app',
+      'C:\\Program Files (x86)\\Common',
+      'C:\\ProgramData\\Secrets',
+    ]) {
+      assert.equal(isBlockedSystemPath(blocked), true, `must block ${blocked}`);
+    }
+    assert.equal(isBlockedSystemPath(os.homedir(), { rejectBareHome: true }), true);
+    assert.equal(isBlockedSystemPath(os.homedir(), { rejectBareHome: false }), false);
+    assert.equal(isBlockedSystemPath(path.join(os.homedir(), 'projects', 'demo'), { rejectBareHome: true }), false);
+  });
+});
+
+describe('Paint Studio MCP App In-Process Progress & UI Capability Tests', () => {
+  test('paint_studio_refine_image emits notifications/progress and returns handle-only staged metadata', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-progress-test-'));
+    const mockGemini = {
+      async refineImage({ image, stylePreset, prompt, signal }) {
+        assert.ok(image && image.length > 0);
+        assert.equal(stylePreset, 'watercolor');
+        assert.equal(prompt, 'brighten sky');
+        assert.ok(signal instanceof AbortSignal);
+        return {
+          image: MINIMAL_PNG.toString('base64'),
+          mimeType: 'image/png',
+        };
+      },
+    };
+
+    const serverCtx = await createPaintStudioMcpServer({
+      dataDir: tempDir,
+      geminiService: mockGemini,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client(
+      { name: 'progress-test-client', version: '1.0.0' },
+      {
+        capabilities: {
+          extensions: {
+            'io.modelcontextprotocol/ui': {
+              mimeTypes: ['text/html;profile=mcp-app'],
+            },
+          },
+        },
+      }
+    );
+
+    try {
+      await Promise.all([
+        serverCtx.mcpServer.connect(serverTransport),
+        client.connect(clientTransport),
+      ]);
+
+      // Verify getUiCapability detection in open_paint_studio
+      const openRes = await client.callTool({ name: 'open_paint_studio', arguments: {} });
+      assert.ok(!openRes.isError);
+      assert.equal(openRes.structuredContent.uiSupported, true);
+
+      // Stage an input image
+      const staged = serverCtx.stagedStore.stageBuffer(MINIMAL_PNG, 'input.png', 'image/png');
+
+      // Call paint_studio_refine_image with onprogress callback
+      const progressEvents = [];
+      const refineRes = await client.callTool(
+        {
+          name: 'paint_studio_refine_image',
+          arguments: {
+            stagedId: staged.stagedId,
+            stylePreset: 'watercolor',
+            prompt: 'brighten sky',
+          },
+        },
+        undefined,
+        {
+          onprogress: (p) => progressEvents.push(p),
+          resetTimeoutOnProgress: true,
+        }
+      );
+
+      assert.ok(!refineRes.isError);
+      assert.ok(progressEvents.length >= 3, 'must receive multiple progress notifications');
+      assert.equal(progressEvents[0].progress, 10);
+      assert.equal(progressEvents[progressEvents.length - 1].progress, 100);
+      assert.equal(progressEvents[progressEvents.length - 1].total, 100);
+
+      // Handle-only response (no giant base64 blob in structuredContent)
+      const out = refineRes.structuredContent;
+      assert.ok(out.stagedId && out.stagedId !== staged.stagedId);
+      assert.ok(out.resourceUri.startsWith('paint-studio://staged/'));
+      assert.ok(fs.existsSync(out.filePath));
+      assert.equal(out.image, undefined, 'must not return inline base64 bytes in tool result');
+    } finally {
+      await client.close().catch(() => {});
+      await serverCtx.close().catch(() => {});
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Paint Studio MCP App Server & Loopback Binary Transfer Integration Tests', () => {
   let tempRoot;
-  let appDataDir;
+  let dataDir;
   let workspaceRoot;
-  let serverProc;
-  let testPort;
-  let baseUrl;
-  let testPngBase64;
-  const sidecarToken = 'test-sidecar-secret-token-123';
+  let outsideDir;
+  let client;
+  let transport;
+  let testRoots = [];
+  let transferConfig;
 
   before(async () => {
-    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-paint-test-'));
-    appDataDir = path.join(tempRoot, 'appdata');
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-mcp-test-'));
+    dataDir = path.join(tempRoot, 'plugin-data');
     workspaceRoot = path.join(tempRoot, 'workspace');
-
-    const session1Dir = path.join(appDataDir, 'brain', 'valid-session-1');
-    const logsDir = path.join(session1Dir, '.system_generated', 'logs');
-    fs.mkdirSync(logsDir, { recursive: true });
-    fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), '{"step_index":0}\n', 'utf-8');
+    outsideDir = path.join(tempRoot, 'outside-temp');
+    fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(workspaceRoot, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
 
-    const pngBuf = await sharp({
-      create: {
-        width: 64,
-        height: 64,
-        channels: 4,
-        background: { r: 10, g: 120, b: 230, alpha: 1 },
+    // Seed workspace and outside files (including symlink escape tests)
+    fs.mkdirSync(path.join(workspaceRoot, 'sprites'), { recursive: true });
+    fs.writeFileSync(path.join(workspaceRoot, 'hero.png'), MINIMAL_PNG);
+    fs.writeFileSync(path.join(workspaceRoot, 'notes.txt'), 'secret-text-file', 'utf-8');
+    fs.writeFileSync(path.join(workspaceRoot, 'sprites', 'idle.psd'), Buffer.from('8BPS\x00\x01', 'binary'));
+    fs.writeFileSync(path.join(outsideDir, 'outside.png'), MINIMAL_PNG);
+    fs.symlinkSync(path.join(outsideDir, 'outside.png'), path.join(workspaceRoot, 'escape-link.png'));
+    fs.symlinkSync(path.join(workspaceRoot, 'notes.txt'), path.join(workspaceRoot, 'nonimage-link.png'));
+
+    // Include projectRoot in ListRoots to prove plugin's own dir is NOT blacklisted
+    testRoots = [
+      { uri: pathToFileURL(workspaceRoot).href, name: 'Test Workspace' },
+      { uri: pathToFileURL(projectRoot).href, name: 'Plugin Repo' },
+    ];
+
+    const serverEntry = path.join(projectRoot, 'dist', 'server.mjs');
+    assert.ok(fs.existsSync(serverEntry), `dist/server.mjs must exist before running tests (${serverEntry})`);
+
+    transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [serverEntry, `--data-dir=${dataDir}`],
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
       },
-    })
-      .png()
-      .toBuffer();
-    testPngBase64 = `data:image/png;base64,${pngBuf.toString('base64')}`;
+      stderr: 'pipe',
+    });
 
-    const stepMediaDir = path.join(session1Dir, '.system_generated', 'steps', '71');
-    fs.mkdirSync(stepMediaDir, { recursive: true });
-    fs.writeFileSync(path.join(stepMediaDir, 'media_0.png'), pngBuf);
-
-    testPort = await getFreePort();
-    baseUrl = `http://127.0.0.1:${testPort}`;
-
-    const loaderPath = path.join(
-      os.homedir(),
-      '.gemini',
-      'antigravity',
-      'lib',
-      'node_modules',
-      'sidecar_sdk',
-      'register_loader.js'
-    );
-    const loaderUrl = pathToFileURL(loaderPath).href;
-
-    serverProc = spawn(
-      process.execPath,
-      [`--import=${loaderUrl}`, path.join(projectRoot, 'sidecars/studio/run.mjs')],
-      {
-        cwd: projectRoot,
-        env: {
-          ...process.env,
-          NODE_ENV: 'production',
-          ANTIGRAVITY_CONVERSATION_ID: '',
-          ANTIGRAVITY_SIDECAR_WEB_PORT: String(testPort),
-          ANTIGRAVITY_SIDECAR_UI_TOKEN: sidecarToken,
-          ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:50000',
-          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
-          ANTIGRAVITY_APP_DATA_DIR: appDataDir,
-          WORKSPACE_ROOT: workspaceRoot,
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
+    client = new Client(
+      { name: 'paint-studio-test-host', version: '1.0.0' },
+      { capabilities: { roots: { listChanged: true } } }
     );
 
-    const deadline = Date.now() + 8000;
-    let ready = false;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(`${baseUrl}/api/health`);
-        if (res.ok) {
-          ready = true;
-          break;
-        }
-      } catch {
-        // Server still starting
-      }
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    assert.ok(ready, `SidecarApp failed to start on port ${testPort}`);
+    client.setRequestHandler(ListRootsRequestSchema, async () => ({
+      roots: testRoots,
+    }));
+
+    await client.connect(transport);
   });
 
   after(async () => {
-    if (serverProc && !serverProc.killed) {
-      serverProc.kill('SIGTERM');
-      await new Promise((resolve) => {
-        serverProc.once('exit', resolve);
-        setTimeout(resolve, 1000);
-      });
+    if (client) {
+      await client.close().catch(() => {});
     }
     if (tempRoot && fs.existsSync(tempRoot)) {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
-  test('GET /api/health returns 200 with ok status and sidecar port', async () => {
-    const res = await fetch(`${baseUrl}/api/health`);
-    assert.strictEqual(res.status, 200);
-    const data = await res.json();
-    assert.strictEqual(data.status, 'ok');
-    assert.strictEqual(data.port, testPort);
+  test('tools/list exposes open_paint_studio with aux_pane only (no global) and all 5 app-only tools via registerAppTool', async () => {
+    const { tools } = await client.listTools();
+    const openTool = tools.find((t) => t.name === 'open_paint_studio');
+    assert.ok(openTool, 'open_paint_studio tool must be registered');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://paint-studio/app.html');
+    assert.equal(openTool._meta?.['ui/resourceUri'], 'ui://paint-studio/app.html');
+    assert.deepEqual(openTool._meta?.ui?.visibility, ['model', 'app']);
+
+    const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+    assert.ok(entrypoints.some((e) => e.type === 'aux_pane' && e.title === 'Paint Studio'));
+    assert.ok(!entrypoints.some((e) => e.type === 'global'), 'must NOT register a global entrypoint');
+
+    for (const appOnlyName of [
+      'paint_studio_get_state',
+      'paint_studio_save_preferences',
+      'paint_studio_set_workspace',
+      'paint_studio_list_files',
+      'paint_studio_refine_image',
+    ]) {
+      const tool = tools.find((t) => t.name === appOnlyName);
+      assert.ok(tool, `${appOnlyName} must be registered`);
+      assert.deepEqual(tool._meta?.ui?.visibility, ['app']);
+    }
   });
 
-  test('GET /, /preload.js, /app.js, /styles.css, and /assets/logo.svg serve classic UI extension assets without crossorigin', async () => {
-    const indexRes = await fetch(`${baseUrl}/`);
-    assert.strictEqual(indexRes.status, 200);
-    const html = await indexRes.text();
-    assert.ok(html.includes('<link rel="stylesheet" href="/styles.css">'));
-    assert.ok(html.includes('<script src="/preload.js"></script>'));
-    assert.ok(html.includes('<script src="/app.js"></script>'));
-    assert.ok(!html.includes('crossorigin'), 'index.html must not contain crossorigin attributes');
-    assert.ok(!html.includes('type="module"'), 'index.html must not contain type="module" scripts');
+  test('resources/read serves single-file ui://paint-studio/app.html with connectDomains only (no redundant resourceDomains)', async () => {
+    const { resources } = await client.listResources();
+    const uiRes = resources.find((r) => r.uri === 'ui://paint-studio/app.html');
+    assert.ok(uiRes, 'ui://paint-studio/app.html must appear in resources/list');
+    assert.equal(uiRes.mimeType, 'text/html;profile=mcp-app');
 
-    const preloadRes = await fetch(`${baseUrl}/preload.js`);
-    assert.strictEqual(preloadRes.status, 200);
-    const preloadText = await preloadRes.text();
-    assert.ok(preloadText.includes('window.sidecar'));
+    const readResult = await client.readResource({ uri: 'ui://paint-studio/app.html' });
+    assert.equal(readResult.contents.length, 1);
+    const item = readResult.contents[0];
+    assert.equal(item.mimeType, 'text/html;profile=mcp-app');
+    assert.ok(item.text && item.text.length > 1000, 'HTML UI must be non-empty');
+    assert.ok(Buffer.byteLength(item.text, 'utf-8') < 10 * 1024 * 1024, 'HTML UI must be < 10 MiB');
+    assert.ok(!/<script[^>]+src=/i.test(item.text), 'singlefile bundle must not have external script tags');
+    assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(item.text), 'singlefile bundle must not have external stylesheet links');
 
-    const jsRes = await fetch(`${baseUrl}/app.js`);
-    assert.strictEqual(jsRes.status, 200);
-
-    const cssRes = await fetch(`${baseUrl}/styles.css`);
-    assert.strictEqual(cssRes.status, 200);
-    assert.ok(cssRes.headers.get('content-type')?.includes('text/css'));
-
-    const logoRes = await fetch(`${baseUrl}/assets/logo.svg`);
-    assert.strictEqual(logoRes.status, 200);
-    assert.strictEqual(logoRes.headers.get('content-type'), 'image/svg+xml');
-    const logoSvg = await logoRes.text();
-    assert.ok(logoSvg.includes('viewBox="0 0 128 128"'));
-    assert.ok(!logoSvg.includes('<rect width='), 'logo.svg must not have a full-canvas background rect');
-
-    const templateRes = await fetch(`${baseUrl}/api/template?session_id=valid-session-1`);
-    assert.strictEqual(templateRes.status, 200);
-    assert.ok(templateRes.headers.get('content-type')?.includes('text/html'));
-    assert.strictEqual(templateRes.headers.get('access-control-allow-origin'), '*');
-    const templateHtml = await templateRes.text();
-    assert.ok(templateHtml.includes('window.__STUDIO_EMBED__'));
-    assert.ok(templateHtml.includes('studio-mode-inline'));
-
-    const optionsRes = await fetch(`${baseUrl}/api/ai/refine`, { method: 'OPTIONS' });
-    assert.strictEqual(optionsRes.status, 204);
-    assert.strictEqual(optionsRes.headers.get('access-control-allow-origin'), '*');
+    const csp = item._meta?.ui?.csp;
+    assert.ok(Array.isArray(csp?.connectDomains) && csp.connectDomains.length === 1);
+    assert.equal(csp.resourceDomains, undefined, 'redundant resourceDomains must be omitted');
+    const origin = csp.connectDomains[0];
+    assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/, 'CSP connectDomains must be bare origin only');
   });
 
-  test('POST requests without X-Sidecar-Token are rejected with 401 unauthorized', async () => {
-    const res = await fetch(`${baseUrl}/api/artifact`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        session_id: 'valid-session-1',
-        filename: 'unauth.png',
-        data: testPngBase64,
-      }),
-    });
-    assert.strictEqual(res.status, 401);
-  });
-
-  test('GET /api/sessions and GET /api/session/active discover isolated temp brain session', async () => {
-    const sessionsRes = await fetch(`${baseUrl}/api/sessions`);
-    assert.strictEqual(sessionsRes.status, 200);
-    const sessionsData = await sessionsRes.json();
-    assert.ok(Array.isArray(sessionsData.sessions));
-    assert.ok(sessionsData.sessions.some((s) => s.id === 'valid-session-1'));
-
-    const activeRes = await fetch(`${baseUrl}/api/session/active`);
-    assert.strictEqual(activeRes.status, 200);
-    const activeData = await activeRes.json();
-    assert.strictEqual(activeData.sessionId, 'valid-session-1');
-  });
-
-  test('POST /api/artifact and GET /api/artifact allow valid .png/.psd and block traversal and .jsonl', async () => {
-    const sessionId = 'valid-session-1';
-    const authHeaders = {
-      'Content-Type': 'application/json',
-      'X-Sidecar-Token': sidecarToken,
-    };
-
-    // Save valid .png artifact
-    const postPng = await fetch(`${baseUrl}/api/artifact`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        session_id: sessionId,
-        filename: 'test-sketch.png',
-        data: testPngBase64,
-      }),
-    });
-    assert.strictEqual(postPng.status, 200);
-
-    // Retrieve valid .png artifact
-    const getPng = await fetch(
-      `${baseUrl}/api/artifact?session_id=${sessionId}&filename=test-sketch.png`
-    );
-    assert.strictEqual(getPng.status, 200);
-    assert.strictEqual(getPng.headers.get('content-type'), 'image/png');
-
-    // Save valid .psd artifact
-    const psdStubBase64 = Buffer.from('8BPS\x00\x01', 'binary').toString('base64');
-    const postPsd = await fetch(`${baseUrl}/api/artifact`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        session_id: sessionId,
-        filename: 'layers.psd',
-        data: psdStubBase64,
-      }),
-    });
-    assert.strictEqual(postPsd.status, 200);
-
-    // Block path traversal outside session directory
-    const traversalGet = await fetch(
-      `${baseUrl}/api/artifact?session_id=${sessionId}&filename=${encodeURIComponent('../../etc/passwd')}`
-    );
+  test('open_paint_studio omits loopback secret, enforces workspace scope on args.file, and blocks symlink escapes', async () => {
+    const res = await client.callTool({ name: 'open_paint_studio', arguments: {} });
+    assert.ok(!res.isError);
+    const sc = res.structuredContent;
+    assert.equal(sc.transfer, undefined, 'open_paint_studio MUST NOT leak transfer credentials');
+    assert.equal(sc.workspaceDir, path.resolve(workspaceRoot));
     assert.ok(
-      traversalGet.status === 400 || traversalGet.status === 403,
-      `Expected 400 or 403 for ../../etc/passwd, got ${traversalGet.status}`
+      sc.workspaceRoots.includes(path.resolve(projectRoot)),
+      'plugin repo root must NOT be blacklisted during workspace discovery'
     );
 
-    // Allow reading step media image in .system_generated/steps/71/media_0.png
-    const stepMediaGet = await fetch(
-      `${baseUrl}/api/artifact?session_id=${sessionId}&filename=${encodeURIComponent('.system_generated/steps/71/media_0.png')}`
-    );
-    assert.strictEqual(stepMediaGet.status, 200);
-    assert.strictEqual(stepMediaGet.headers.get('content-type'), 'image/png');
+    // App-only paint_studio_get_state returns transfer with token and draftUrl
+    const stateRes = await client.callTool({ name: 'paint_studio_get_state', arguments: {} });
+    assert.ok(!stateRes.isError);
+    const stateSc = stateRes.structuredContent;
+    assert.ok(stateSc.transfer?.origin?.startsWith('http://127.0.0.1:'));
+    assert.ok(stateSc.transfer?.token?.length >= 32);
+    assert.ok(stateSc.transfer?.draftUrl?.endsWith('/api/draft'));
+    transferConfig = stateSc.transfer;
 
-    // Discover step media image in GET /api/artifacts
-    const listArtifactsRes = await fetch(`${baseUrl}/api/artifacts?session_id=${sessionId}`);
-    assert.strictEqual(listArtifactsRes.status, 200);
-    const listArtifactsData = await listArtifactsRes.json();
-    assert.ok(
-      listArtifactsData.artifacts.some(
-        (a) => a.filename === '.system_generated/steps/71/media_0.png' && a.source === 'Step Media'
-      )
-    );
-
-    // Block writing into .system_generated via POST /api/artifact
-    const postSysGen = await fetch(`${baseUrl}/api/artifact`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        session_id: sessionId,
-        filename: '.system_generated/steps/71/media_0.png',
-        data: testPngBase64,
-      }),
+    // Opening with explicit plugin repo dir succeeds
+    const pluginWsRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { workspaceDir: projectRoot },
     });
-    assert.strictEqual(postSysGen.status, 400);
+    assert.ok(!pluginWsRes.isError);
+    assert.equal(pluginWsRes.structuredContent.workspaceDir, fs.realpathSync(projectRoot));
 
-    // Block reading internal transcript.jsonl
-    const transcriptGet = await fetch(
-      `${baseUrl}/api/artifact?session_id=${sessionId}&filename=${encodeURIComponent('.system_generated/logs/transcript.jsonl')}`
-    );
-    assert.ok(
-      transcriptGet.status === 400 || transcriptGet.status === 403,
-      `Expected 400 or 403 for transcript.jsonl, got ${transcriptGet.status}`
-    );
-
-    // Block saving forbidden .jsonl extension
-    const postJsonl = await fetch(`${baseUrl}/api/artifact`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        session_id: sessionId,
-        filename: 'evil.jsonl',
-        data: Buffer.from('{}').toString('base64'),
-      }),
+    // Restore workspaceRoot
+    await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { workspaceDir: workspaceRoot },
     });
-    assert.ok(
-      postJsonl.status === 400 || postJsonl.status === 403,
-      `Expected 400 or 403 for .jsonl upload, got ${postJsonl.status}`
-    );
+
+    // Missing file inside workspace returns clean 404 initialFileError
+    const missingRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { file: path.join(workspaceRoot, 'does-not-exist.png') },
+    });
+    assert.ok(!missingRes.isError);
+    assert.equal(missingRes.structuredContent.initialFile, null);
+    assert.equal(missingRes.structuredContent.initialFileError.statusCode, 404);
+
+    // Existing file resolves relative to workspaceDir and includes mtimeMs
+    const existingRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { file: 'hero.png' },
+    });
+    assert.ok(!existingRes.isError);
+    assert.equal(existingRes.structuredContent.initialFile.name, 'hero.png');
+    assert.equal(existingRes.structuredContent.initialFile.ext, '.png');
+    assert.equal(typeof existingRes.structuredContent.initialFile.mtimeMs, 'number');
+
+    // Out-of-workspace file is rejected by tightened args.file validation
+    const outsideRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { file: path.join(outsideDir, 'outside.png') },
+    });
+    assert.equal(outsideRes.isError, true, 'must reject out-of-workspace args.file');
+
+    // Symlink escaping workspace is rejected
+    const escapeLinkRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { file: path.join(workspaceRoot, 'escape-link.png') },
+    });
+    assert.equal(escapeLinkRes.isError, true, 'must reject symlink escaping allowed workspace root');
+
+    // Symlink inside workspace pointing to non-image file is rejected
+    const nonImgLinkRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { file: path.join(workspaceRoot, 'nonimage-link.png') },
+    });
+    assert.equal(nonImgLinkRes.isError, true, 'must reject symlink targeting non-image file');
   });
 
-  test('POST /api/ai/refine rejects missing image or unknown stylePreset with 400', async () => {
-    const authHeaders = {
-      'Content-Type': 'application/json',
-      'X-Sidecar-Token': sidecarToken,
-    };
-
-    const missingImgRes = await fetch(`${baseUrl}/api/ai/refine`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        prompt: 'Make it clean',
-        stylePreset: 'beautify',
-      }),
+  test('app-only tools persist preferences atomically (0600) and reject blocked lastWorkspace before writing', async () => {
+    const savePrefsRes = await client.callTool({
+      name: 'paint_studio_save_preferences',
+      arguments: {
+        brushSize: 18,
+        brushOpacity: 0.75,
+        primaryColor: '#ff3366',
+        lastFormat: 'psd',
+      },
     });
-    assert.strictEqual(missingImgRes.status, 400);
+    assert.ok(!savePrefsRes.isError);
+    assert.equal(savePrefsRes.structuredContent.preferences.brushSize, 18);
+    assert.equal(savePrefsRes.structuredContent.preferences.primaryColor, '#ff3366');
 
-    const badPresetRes = await fetch(`${baseUrl}/api/ai/refine`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        image: testPngBase64,
-        stylePreset: 'unknown_invalid_preset_xyz',
-      }),
+    const prefsFile = path.join(dataDir, 'preferences.json');
+    assert.ok(fs.existsSync(prefsFile));
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(prefsFile).mode & 0o777;
+      assert.equal(mode, 0o600, 'preferences.json must be written with 0600 permissions');
+    }
+
+    // Blocked lastWorkspace in save_preferences MUST fail and NOT corrupt preferences.json
+    for (const blockedWs of ['/etc', os.homedir(), '/', 'C:\\Windows\\System32']) {
+      const badPrefRes = await client.callTool({
+        name: 'paint_studio_save_preferences',
+        arguments: { lastWorkspace: blockedWs },
+      });
+      assert.equal(badPrefRes.isError, true, `save_preferences must reject lastWorkspace=${blockedWs}`);
+      const storedPrefs = JSON.parse(fs.readFileSync(prefsFile, 'utf-8'));
+      assert.notEqual(
+        storedPrefs.lastWorkspace,
+        blockedWs,
+        `preferences.json must not persist blocked lastWorkspace=${blockedWs}`
+      );
+    }
+
+    const listRes = await client.callTool({
+      name: 'paint_studio_list_files',
+      arguments: { directory: workspaceRoot },
     });
-    assert.strictEqual(badPresetRes.status, 400);
+    assert.ok(!listRes.isError);
+    const entries = listRes.structuredContent.listing.entries;
+    assert.ok(entries.some((e) => e.name === 'sprites' && e.kind === 'dir'));
+    assert.ok(entries.some((e) => e.name === 'hero.png' && e.kind === 'file'));
+
+    // Reject arbitrary outside directories in list_files
+    for (const forbiddenDir of ['/etc', os.homedir(), outsideDir]) {
+      const forbiddenList = await client.callTool({
+        name: 'paint_studio_list_files',
+        arguments: { directory: forbiddenDir },
+      });
+      assert.equal(forbiddenList.isError, true, `list_files must reject ${forbiddenDir}`);
+    }
+
+    // Reject bare $HOME and /etc in set_workspace
+    for (const forbiddenWs of ['/etc', os.homedir(), '/', 'C:\\Windows']) {
+      const res = await client.callTool({
+        name: 'paint_studio_set_workspace',
+        arguments: { directory: forbiddenWs },
+      });
+      assert.equal(res.isError, true, `set_workspace must reject ${forbiddenWs}`);
+    }
   });
 
-  test('GET /api/fs/info and POST /api/fs/save resolve file:// workspace URIs, save PSD/PNG, and block disallowed paths', async () => {
-    const authHeaders = {
-      'Content-Type': 'application/json',
-      'X-Sidecar-Token': sidecarToken,
-    };
-    const workspaceUri = pathToFileURL(workspaceRoot).href;
+  test('loopback enforces atomic saves, narrow FS scope, symlink extension checks, staging, and drafts', async () => {
+    assert.ok(transferConfig, 'transferConfig must be initialized from paint_studio_get_state');
 
-    const infoRes = await fetch(
-      `${baseUrl}/api/fs/info?session_id=valid-session-1&workspace_uri=${encodeURIComponent(workspaceUri)}`
-    );
-    assert.strictEqual(infoRes.status, 200);
-    const infoData = await infoRes.json();
-    assert.strictEqual(infoData.workspaceDir, workspaceRoot);
-    assert.ok(infoData.sessionDir);
+    // Health check & CORS OPTIONS
+    const healthRes = await fetch(`${transferConfig.origin}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const optRes = await fetch(transferConfig.stageUrl, { method: 'OPTIONS' });
+    assert.equal(optRes.status, 204);
+    assert.equal(optRes.headers.get('access-control-allow-origin'), '*');
 
-    // Save PSD to workspaceDir
-    const psdStubBase64 = Buffer.from('8BPS\x00\x01', 'binary').toString('base64');
-    const savePsdRes = await fetch(`${baseUrl}/api/fs/save`, {
+    // Missing/wrong token fails fast with 401
+    const unauthStage = await fetch(transferConfig.stageUrl, {
       method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        directory: workspaceRoot,
-        filename: 'saved-project.psd',
-        data: psdStubBase64,
-        workspaceUris: [workspaceUri],
-      }),
+      headers: { 'Content-Type': 'image/png', 'X-Filename': 'unauth.png' },
+      body: MINIMAL_PNG,
     });
-    assert.strictEqual(savePsdRes.status, 200);
-    const savePsdData = await savePsdRes.json();
-    assert.strictEqual(savePsdData.success, true);
-    assert.ok(fs.existsSync(savePsdData.path));
+    assert.equal(unauthStage.status, 401);
 
-    // Save PNG to workspaceDir
-    const savePngRes = await fetch(`${baseUrl}/api/fs/save`, {
+    // Stage raw binary PNG via POST /api/stage
+    const stageRes = await fetch(transferConfig.stageUrl, {
       method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        directory: workspaceRoot,
-        filename: 'exported.png',
-        data: testPngBase64,
-        workspaceUris: [workspaceUri],
-      }),
+      headers: {
+        'Content-Type': 'image/png',
+        'X-Paint-Studio-Token': transferConfig.token,
+        'X-Filename': encodeURIComponent('sketch-test.png'),
+      },
+      body: MINIMAL_PNG,
     });
-    assert.strictEqual(savePngRes.status, 200);
-    const savePngData = await savePngRes.json();
-    assert.strictEqual(savePngData.success, true);
-    assert.ok(fs.existsSync(savePngData.path));
+    assert.equal(stageRes.status, 200);
+    const staged = await stageRes.json();
+    assert.ok(staged.resourceUri.startsWith('paint-studio://staged/'));
+    assert.ok(fs.existsSync(staged.filePath));
 
-    // Block saving outside user/workspace directories
-    const badPathRes = await fetch(`${baseUrl}/api/fs/save`, {
+    // Read staged image back via MCP resources/read
+    const resourceRes = await client.readResource({ uri: staged.resourceUri });
+    assert.equal(resourceRes.contents[0].mimeType, 'image/png');
+    assert.deepEqual(Buffer.from(resourceRes.contents[0].blob, 'base64'), MINIMAL_PNG);
+
+    // Save raw PSD atomically to workspace via POST /api/save
+    const psdStub = Buffer.from('8BPS\x00\x01', 'binary');
+    const saveRes = await fetch(transferConfig.saveUrl, {
       method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        directory: '/etc',
-        filename: 'forbidden.png',
-        data: testPngBase64,
-      }),
+      headers: {
+        'Content-Type': 'image/vnd.adobe.photoshop',
+        'X-Paint-Studio-Token': transferConfig.token,
+        'X-Directory': encodeURIComponent(workspaceRoot),
+        'X-Filename': encodeURIComponent('output.psd'),
+      },
+      body: psdStub,
     });
-    assert.strictEqual(badPathRes.status, 403);
+    assert.equal(saveRes.status, 200);
+    const saved = await saveRes.json();
+    assert.equal(saved.success, true);
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(saved.path).mode & 0o777;
+      assert.equal(mode, 0o600, 'POST /api/save must write atomically with 0600 permissions');
+    }
+    const leftovers = fs.readdirSync(workspaceRoot).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftovers, [], 'atomic save must not leave temp files behind');
 
-    // Open saved PSD via GET /api/fs/open (used by ?file= custom file viewer)
-    const openPsdRes = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(savePsdData.path)}`
+    // Read saved PSD via GET /api/file
+    const openRes = await fetch(
+      `${transferConfig.openUrl}?path=${encodeURIComponent(saved.path)}`,
+      { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
     );
-    assert.strictEqual(openPsdRes.status, 200);
-    assert.strictEqual(openPsdRes.headers.get('content-type'), 'image/vnd.adobe.photoshop');
-    const openPsdBuf = Buffer.from(await openPsdRes.arrayBuffer());
-    assert.strictEqual(openPsdBuf.toString('binary'), '8BPS\x00\x01');
+    assert.equal(openRes.status, 200);
+    assert.equal(openRes.headers.get('content-type'), 'image/vnd.adobe.photoshop');
+    assert.deepEqual(Buffer.from(await openRes.arrayBuffer()), psdStub);
 
-    // Open saved PNG via GET /api/fs/open (used by ?file= custom file viewer)
-    const openPngRes = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(savePngData.path)}`
+    // GET /api/file must reject symlink inside workspace targeting a non-image file
+    const symlinkNonImgRes = await fetch(
+      `${transferConfig.openUrl}?path=${encodeURIComponent(path.join(workspaceRoot, 'nonimage-link.png'))}`,
+      { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
     );
-    assert.strictEqual(openPngRes.status, 200);
-    assert.strictEqual(openPngRes.headers.get('content-type'), 'image/png');
-    const openPngBuf = Buffer.from(await openPngRes.arrayBuffer());
-    assert.ok(openPngBuf.length > 0);
+    assert.equal(symlinkNonImgRes.status, 400, 'GET /api/file must reject symlink to non-image file');
 
-    // Open step media image in .system_generated/steps/71/media_0.png via GET /api/fs/open
-    const stepMediaPath = path.join(
-      appDataDir,
-      'brain',
-      'valid-session-1',
-      '.system_generated',
-      'steps',
-      '71',
-      'media_0.png'
-    );
-    const openStepMediaRes = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(stepMediaPath)}`
-    );
-    assert.strictEqual(openStepMediaRes.status, 200);
-    assert.strictEqual(openStepMediaRes.headers.get('content-type'), 'image/png');
-    const openStepMediaBuf = Buffer.from(await openStepMediaRes.arrayBuffer());
-    assert.ok(openStepMediaBuf.length > 0);
+    // Narrow FS roots: block saving to /etc, bare $HOME, and arbitrary outside /tmp directory
+    for (const blockedDir of ['/etc', os.homedir(), outsideDir]) {
+      const badSave = await fetch(transferConfig.saveUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Paint-Studio-Token': transferConfig.token,
+          'X-Directory': encodeURIComponent(blockedDir),
+          'X-Filename': encodeURIComponent('forbidden.png'),
+        },
+        body: MINIMAL_PNG,
+      });
+      assert.equal(badSave.status, 403, `POST /api/save must reject ${blockedDir} with 403`);
+    }
 
-    // Block reading internal logs inside .system_generated via GET /api/fs/open
-    const fakeLogsPngPath = path.join(
-      appDataDir,
-      'brain',
-      'valid-session-1',
-      '.system_generated',
-      'logs',
-      'secret.png'
+    // Narrow FS roots: block reading arbitrary outside /tmp file and $HOME file
+    const outsidePath = path.join(outsideDir, 'outside.png');
+    const blockedOutside = await fetch(
+      `${transferConfig.openUrl}?path=${encodeURIComponent(outsidePath)}`,
+      { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
     );
-    const openLogsRes = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(fakeLogsPngPath)}`
-    );
-    assert.strictEqual(openLogsRes.status, 400);
+    assert.equal(blockedOutside.status, 403);
 
-    // Block reading disallowed paths or extensions via GET /api/fs/open
-    const openEtcRes = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent('/etc/passwd')}`
+    const blockedHomeRead = await fetch(
+      `${transferConfig.openUrl}?path=${encodeURIComponent(path.join(os.homedir(), 'secret.png'))}`,
+      { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
     );
-    assert.ok(openEtcRes.status === 400 || openEtcRes.status === 403);
+    assert.equal(blockedHomeRead.status, 403);
 
-    // Support workspace_uri and workspace_uris query parameters on GET /api/fs/open
-    const openWithWorkspaceUri = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(savePngData.path)}&workspace_uri=${encodeURIComponent(workspaceUri)}`
-    );
-    assert.strictEqual(openWithWorkspaceUri.status, 200);
+    // Draft autosave lifecycle: POST -> state meta -> GET -> DELETE -> 404
+    const saveDraftRes = await fetch(transferConfig.draftUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'image/vnd.adobe.photoshop',
+        'X-Paint-Studio-Token': transferConfig.token,
+        'X-Document-Name': encodeURIComponent('wireframe.psd'),
+      },
+      body: psdStub,
+    });
+    assert.equal(saveDraftRes.status, 200);
+    const draftMeta = await saveDraftRes.json();
+    assert.equal(draftMeta.saved, true);
+    assert.equal(draftMeta.documentName, 'wireframe.psd');
 
-    const openWithWorkspaceUris = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(savePngData.path)}&workspace_uris=${encodeURIComponent(JSON.stringify([workspaceUri]))}`
-    );
-    assert.strictEqual(openWithWorkspaceUris.status, 200);
+    const stateWithDraft = await client.callTool({ name: 'paint_studio_get_state', arguments: {} });
+    assert.equal(stateWithDraft.structuredContent.draft.documentName, 'wireframe.psd');
 
-    // Fail fast with 400 on malformed workspace_uris JSON
-    const malformedWorkspaceUrisRes = await fetch(
-      `${baseUrl}/api/fs/open?file=${encodeURIComponent(savePngData.path)}&workspace_uris=${encodeURIComponent('not-json')}`
-    );
-    assert.strictEqual(malformedWorkspaceUrisRes.status, 400);
-  });
+    const getDraftRes = await fetch(transferConfig.draftUrl, {
+      headers: { 'X-Paint-Studio-Token': transferConfig.token },
+    });
+    assert.equal(getDraftRes.status, 200);
+    assert.equal(decodeURIComponent(getDraftRes.headers.get('x-document-name') || ''), 'wireframe.psd');
+    assert.deepEqual(Buffer.from(await getDraftRes.arrayBuffer()), psdStub);
 
-  if (process.platform !== 'win32' && fs.existsSync('/tmp')) {
-    test('POST /api/fs/save and GET /api/fs/open allow /tmp paths (including macOS /private/tmp symlink)', async () => {
-      const authHeaders = {
+    const delDraftRes = await fetch(transferConfig.draftUrl, {
+      method: 'DELETE',
+      headers: { 'X-Paint-Studio-Token': transferConfig.token },
+    });
+    assert.equal(delDraftRes.status, 200);
+
+    const missingDraftRes = await fetch(transferConfig.draftUrl, {
+      headers: { 'X-Paint-Studio-Token': transferConfig.token },
+    });
+    assert.equal(missingDraftRes.status, 404);
+
+    // Reject invalid AI refine requests cleanly with 400
+    const badRefine = await fetch(transferConfig.refineUrl, {
+      method: 'POST',
+      headers: {
         'Content-Type': 'application/json',
-        'X-Sidecar-Token': sidecarToken,
-      };
-      const slashTmpDir = fs.mkdtempSync('/tmp/agy-paint-slash-tmp-');
-      try {
-        const saveTmpRes = await fetch(`${baseUrl}/api/fs/save`, {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({
-            directory: slashTmpDir,
-            filename: 'bunny_preview.png',
-            data: testPngBase64,
-          }),
-        });
-        assert.strictEqual(saveTmpRes.status, 200);
-
-        const tmpFilePath = path.join(slashTmpDir, 'bunny_preview.png');
-        const openTmpRes = await fetch(
-          `${baseUrl}/api/fs/open?file=${encodeURIComponent(tmpFilePath)}`
-        );
-        assert.strictEqual(openTmpRes.status, 200);
-        assert.strictEqual(openTmpRes.headers.get('content-type'), 'image/png');
-        const openTmpBuf = Buffer.from(await openTmpRes.arrayBuffer());
-        assert.ok(openTmpBuf.length > 0);
-
-        const missingTmpPath = path.join(slashTmpDir, 'missing.svg.png');
-        const missingTmpRes = await fetch(
-          `${baseUrl}/api/fs/open?file=${encodeURIComponent(missingTmpPath)}`
-        );
-        assert.strictEqual(missingTmpRes.status, 404);
-        const missingBody = await missingTmpRes.json();
-        assert.strictEqual(missingBody.statusCode, 404);
-        assert.ok(missingBody.error.includes('File not found'));
-      } finally {
-        fs.rmSync(slashTmpDir, { recursive: true, force: true });
-      }
+        'X-Paint-Studio-Token': transferConfig.token,
+      },
+      body: JSON.stringify({ stagedId: staged.stagedId, stylePreset: 'not_a_real_preset' }),
     });
-  }
-
-  test('buildAllowedFilesystemRoots allows workspace_uri/workspace_uris outside home/tmp and rejects unrelated paths', async () => {
-    const loaderPath = path.join(
-      os.homedir(),
-      '.gemini',
-      'antigravity',
-      'lib',
-      'node_modules',
-      'sidecar_sdk',
-      'register_loader.js'
-    );
-    await import(pathToFileURL(loaderPath).href);
-    const { buildAllowedFilesystemRoots } = await import('../server/index.mjs');
-
-    const isolatedHome = path.join(tempRoot, 'isolated-home');
-    fs.mkdirSync(isolatedHome, { recursive: true });
-
-    const externalWs1 = '/opt/agy-paint-external-ws-1';
-    const externalWs2 = '/opt/agy-paint-external-ws-2';
-    const outsideDir = '/opt/agy-paint-outside-dir';
-
-    const { allowedRoots, isWithinAllowedRoot } = buildAllowedFilesystemRoots(isolatedHome, {
-      workspace_uri: pathToFileURL(externalWs1).href,
-      workspace_uris: JSON.stringify([pathToFileURL(externalWs2).href]),
-    });
-
-    assert.ok(allowedRoots.includes(path.resolve(isolatedHome)));
-    assert.ok(allowedRoots.includes(path.resolve(externalWs1)));
-    assert.ok(allowedRoots.includes(path.resolve(externalWs2)));
-    assert.strictEqual(isWithinAllowedRoot(path.join(externalWs1, 'sprite.png')), true);
-    assert.strictEqual(isWithinAllowedRoot(path.join(externalWs2, 'nested', 'hero.png')), true);
-    assert.strictEqual(isWithinAllowedRoot(path.join(outsideDir, 'secret.png')), false);
+    assert.equal(badRefine.status, 400);
   });
 
-  test('/api/template embeds inline configuration cleanly without raw fetch placeholders', async () => {
-    const templateRes = await fetch(`${baseUrl}/api/template?session_id=valid-session-1`);
-    assert.strictEqual(templateRes.status, 200);
-    const templateHtml = await templateRes.text();
-    assert.ok(templateHtml.includes('window.__STUDIO_EMBED__'));
-    assert.ok(!templateHtml.includes('await fetch(fileUrl)'));
+  test('3-Layer Config: exposes read-only environment status without secrets and persists theme/preset/autosave preferences', async () => {
+    const stateRes = await client.callTool({ name: 'paint_studio_get_state', arguments: {} });
+    assert.ok(!stateRes.isError);
+    const env = stateRes.structuredContent.environment;
+    assert.ok(env, 'environment status must be included in paint_studio_get_state');
+    assert.equal(typeof env.configured, 'boolean');
+    assert.ok(['gemini-api-key', 'vertex-adc', 'unconfigured'].includes(env.provider));
+    assert.equal(typeof env.providerLabel, 'string');
+    assert.equal(typeof env.model, 'string');
+    assert.equal(env.apiKey, undefined, 'must never expose raw API key');
+
+    const prefSave = await client.callTool({
+      name: 'paint_studio_save_preferences',
+      arguments: {
+        theme: 'dark',
+        canvasPreset: '1280x720',
+        autosaveDraft: false,
+      },
+    });
+    assert.ok(!prefSave.isError);
+    assert.equal(prefSave.structuredContent.preferences.theme, 'dark');
+    assert.equal(prefSave.structuredContent.preferences.canvasPreset, '1280x720');
+    assert.equal(prefSave.structuredContent.preferences.autosaveDraft, false);
+
+    const refreshed = await client.callTool({ name: 'paint_studio_get_state', arguments: {} });
+    assert.equal(refreshed.structuredContent.preferences.theme, 'dark');
+    assert.equal(refreshed.structuredContent.preferences.canvasPreset, '1280x720');
+    assert.equal(refreshed.structuredContent.preferences.autosaveDraft, false);
   });
 });
-

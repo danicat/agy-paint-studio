@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { test, describe, before, afterEach } from 'node:test';
+import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,8 +36,7 @@ function createMockDom() {
     let value = '';
     let textContent = '';
     let innerHTML = '';
-    let focused = false;
-    let open = false;
+    let hidden = false;
     let parentNode = null;
 
     const el = {
@@ -45,23 +44,17 @@ function createMockDom() {
       style: { cssText: '', display: '' },
       dataset: {},
       disabled: false,
-      returnValue: '',
-      rows: 0,
-      placeholder: '',
+      width: 0,
+      height: 0,
       type: '',
-      get open() {
-        return open;
+      title: '',
+      get hidden() {
+        return hidden;
       },
-      set open(v) {
-        open = Boolean(v);
-      },
-      get focused() {
-        return focused;
+      set hidden(v) {
+        hidden = Boolean(v);
       },
       get id() {
-        return id;
-      },
-      get _rawId() {
         return id;
       },
       set id(val) {
@@ -80,6 +73,12 @@ function createMockDom() {
       classList: {
         add: (...names) => names.forEach((n) => classes.add(n)),
         remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (name, force) => {
+          const next = force !== undefined ? Boolean(force) : !classes.has(name);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
         contains: (name) => classes.has(name),
       },
       get value() {
@@ -93,13 +92,18 @@ function createMockDom() {
       },
       set textContent(v) {
         textContent = String(v ?? '');
+        if (textContent === '') {
+          for (const child of children) {
+            if (child.id) elementsById.delete(child.id);
+          }
+          children.length = 0;
+        }
       },
       get innerHTML() {
         return innerHTML;
       },
       set innerHTML(v) {
         innerHTML = String(v ?? '');
-        children.length = 0;
       },
       get children() {
         return children;
@@ -109,18 +113,16 @@ function createMockDom() {
         attributes.set(k, String(v));
       },
       getAttribute: (k) => (attributes.has(k) ? attributes.get(k) : null),
+      removeAttribute: (k) => {
+        attributes.delete(k);
+      },
       appendChild: (child) => {
         child.parentNode = el;
         children.push(child);
         return child;
       },
       remove: () => {
-        const unregisterSubtree = (node) => {
-          if (node._rawId) elementsById.delete(node._rawId);
-          for (const child of node.children || []) unregisterSubtree(child);
-        };
-        unregisterSubtree(el);
-        open = false;
+        if (el.id) elementsById.delete(el.id);
         if (parentNode && Array.isArray(parentNode.children)) {
           const idx = parentNode.children.indexOf(el);
           if (idx >= 0) parentNode.children.splice(idx, 1);
@@ -140,50 +142,100 @@ function createMockDom() {
         }
         return true;
       },
-      focus: () => {
-        focused = true;
+      click: () => {
+        if (el.disabled) return;
+        el.dispatchEvent({ type: 'click', target: el, preventDefault() {} });
       },
-      select: () => {},
-      showModal: () => {
-        open = true;
-        attributes.set('open', '');
+      querySelector: (selector) => {
+        if (selector.startsWith('#')) {
+          return elementsById.get(selector.slice(1)) || null;
+        }
+        return null;
       },
-      close: () => {
-        open = false;
-        attributes.delete('open');
-        el.dispatchEvent({ type: 'close', target: el, preventDefault() {} });
+      querySelectorAll: () => [],
+      getContext: () => ({
+        clearRect: () => {},
+        drawImage: () => {},
+      }),
+      toBlob: (cb, mime = 'image/png') => {
+        cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: mime }));
       },
-      getBoundingClientRect: () => ({ left: 100, right: 500, top: 100, bottom: 500 }),
     };
     return el;
   }
 
+  // Build the AgentDock container with pre-wired elements when innerHTML is assigned
+  function createDockContainer() {
+    const container = createElement('footer');
+    container.id = 'agent-dock';
+
+    const banner = createElement('div');
+    banner.id = 'dock-attached-banner';
+    banner.hidden = true;
+    const bannerLabel = createElement('span');
+    bannerLabel.id = 'dock-attached-label';
+    const clearBtn = createElement('button');
+    clearBtn.id = 'dock-clear-attached-btn';
+    const tray = createElement('div');
+    tray.id = 'dock-context-tray';
+    const input = createElement('textarea');
+    input.id = 'agent-dock-input';
+    const attachBtn = createElement('button');
+    attachBtn.id = 'dock-attach-btn';
+    const sendBtn = createElement('button');
+    sendBtn.id = 'dock-send-btn';
+
+    container.appendChild(banner);
+    banner.appendChild(bannerLabel);
+    banner.appendChild(clearBtn);
+    container.appendChild(tray);
+    container.appendChild(input);
+    container.appendChild(attachBtn);
+    container.appendChild(sendBtn);
+
+    return {
+      container,
+      banner,
+      bannerLabel,
+      clearBtn,
+      tray,
+      input,
+      attachBtn,
+      sendBtn,
+    };
+  }
+
   const body = createElement('body');
+  const statusRegion = createElement('div');
+  statusRegion.id = 'studio-live-status';
+  body.appendChild(statusRegion);
+
   const document = {
     body,
+    documentElement: createElement('html'),
     createElement,
     getElementById: (id) => elementsById.get(id) || null,
-    querySelector: (selector) => {
-      if (selector === 'dialog[open]') {
-        return body.children.find((c) => c.tagName === 'DIALOG' && c.open) || null;
-      }
-      return null;
-    },
+    querySelector: (sel) => (sel.startsWith('#') ? elementsById.get(sel.slice(1)) || null : null),
     querySelectorAll: () => [],
   };
 
-  return { document, body, elementsById, getElementById: document.getElementById };
+  return { document, body, createDockContainer, createElement };
 }
 
-describe('Send to Chat: formatAgentArtworkMessage & ConversationModal comment flow', () => {
+describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
   let formatAgentArtworkMessage;
-  let ConversationModal;
+  let assertPlainTextEnvelope;
+  let PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE;
+  let makeStagedCanvasFilename;
+  let AgentDock;
   let originalGlobals;
 
   before(async () => {
     originalGlobals = {
       window: globalThis.window,
       document: globalThis.document,
+      navigator: globalThis.navigator,
+      HTMLElement: globalThis.HTMLElement,
       HTMLInputElement: globalThis.HTMLInputElement,
       HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
       HTMLSelectElement: globalThis.HTMLSelectElement,
@@ -192,155 +244,236 @@ describe('Send to Chat: formatAgentArtworkMessage & ConversationModal comment fl
 
     const dom = createMockDom();
     globalThis.document = dom.document;
+    globalThis.HTMLElement = class {};
     globalThis.HTMLInputElement = class {};
     globalThis.HTMLTextAreaElement = class {};
     globalThis.HTMLSelectElement = class {};
     globalThis.HTMLDialogElement = class {};
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { platform: 'MacIntel' },
+      configurable: true,
+    });
     globalThis.window = {
-      location: { search: '', protocol: 'http:', href: 'http://127.0.0.1:8080/' },
+      location: { search: '', protocol: 'https:', href: 'https://example.invalid/' },
       addEventListener: () => {},
       removeEventListener: () => {},
       getComputedStyle: () => ({ display: 'flex' }),
-      sidecar: {
-        conversationId: 'session-123',
-        fetch: async () =>
-          new Response(JSON.stringify({ sessions: [] }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          }),
-      },
     };
 
     const imageIOMod = await import(
       transpileTsToDataUrl(path.resolve(__dirname, '../src/utils/imageIO.ts'))
     );
-    const modalMod = await import(
-      transpileTsToDataUrl(path.resolve(__dirname, '../src/ui/ConversationModal.ts'))
+    const dockMod = await import(
+      transpileTsToDataUrl(path.resolve(__dirname, '../src/ui/AgentDock.ts'))
     );
+
     formatAgentArtworkMessage = imageIOMod.formatAgentArtworkMessage;
-    ConversationModal = modalMod.ConversationModal;
+    assertPlainTextEnvelope = imageIOMod.assertPlainTextEnvelope;
+    PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE = imageIOMod.PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE;
+    makeStagedCanvasFilename = imageIOMod.makeStagedCanvasFilename;
+    AgentDock = dockMod.AgentDock;
   });
 
-  afterEach(() => {
-    const dom = createMockDom();
-    globalThis.document = dom.document;
+  after(() => {
+    globalThis.window = originalGlobals.window;
+    globalThis.document = originalGlobals.document;
+    globalThis.HTMLElement = originalGlobals.HTMLElement;
+    globalThis.HTMLInputElement = originalGlobals.HTMLInputElement;
+    globalThis.HTMLTextAreaElement = originalGlobals.HTMLTextAreaElement;
+    globalThis.HTMLSelectElement = originalGlobals.HTMLSelectElement;
+    globalThis.HTMLDialogElement = originalGlobals.HTMLDialogElement;
+    if (originalGlobals.navigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: originalGlobals.navigator,
+        configurable: true,
+      });
+    }
   });
 
-  test('formatAgentArtworkMessage formats optional comment cleanly', () => {
-    assert.equal(
-      formatAgentArtworkMessage('art.png', '/tmp/art.png', 'Make the hat blue'),
-      '![art.png](/tmp/art.png)\n\nMake the hat blue\n\n*Sent from Paint Studio.*'
-    );
-    assert.equal(
-      formatAgentArtworkMessage('art.png', '/tmp/art.png', '   '),
-      '![art.png](/tmp/art.png)\n\n*Drawing sent from Paint Studio.*'
-    );
-    assert.equal(
-      formatAgentArtworkMessage('art.png', '/tmp/art.png'),
-      '![art.png](/tmp/art.png)\n\n*Drawing sent from Paint Studio.*'
-    );
-  });
-
-  test('ConversationModal send mode renders #send-chat-comment, prefills valid session, and handles Enter/Shift+Enter/IME/errors', async () => {
-    const dom = createMockDom();
-    globalThis.document = dom.document;
-
-    let confirmed = null;
-    const modal = new ConversationModal();
-    modal.open('send', 'session-abc-123', async (sessionId, comment) => {
-      confirmed = { sessionId, comment };
+  test('formatAgentArtworkMessage emits canonical plain-text envelope with zero markdown tokens', () => {
+    const withNote = formatAgentArtworkMessage({
+      filePath: '/data/staged/art.png',
+      resourceUri: 'paint-studio://staged/art.png',
+      comment: 'Make the hat blue',
+      width: 800,
+      height: 600,
+      isSelection: false,
     });
+    assert.equal(
+      withNote,
+      '[Paint Studio · Canvas PNG]\nMake the hat blue\n\nFile: /data/staged/art.png\nResource: paint-studio://staged/art.png\nTarget: 800x600 PNG (flattened visible layers)'
+    );
+    assert.equal(PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE.test(withNote), false);
+    assertPlainTextEnvelope(withNote);
 
-    const commentEl = dom.getElementById('send-chat-comment');
-    const sessionInput = dom.getElementById('input-conversation-id');
-    assert.ok(commentEl, '#send-chat-comment textarea must exist in send mode');
-    assert.equal(sessionInput.value, 'session-abc-123');
-    assert.equal(commentEl.focused, true, 'comment textarea should receive focus when session is set');
+    const withoutNote = formatAgentArtworkMessage({
+      filePath: '/data/staged/art.png',
+      resourceUri: 'paint-studio://staged/art.png',
+      comment: '   ',
+      width: 1024,
+      height: 768,
+    });
+    assert.equal(
+      withoutNote,
+      '[Paint Studio · Canvas PNG]\n\nFile: /data/staged/art.png\nResource: paint-studio://staged/art.png\nTarget: 1024x768 PNG (flattened visible layers)'
+    );
+    assertPlainTextEnvelope(withoutNote);
 
-    commentEl.value = 'Fix this button spacing';
+    const selectionMsg = formatAgentArtworkMessage({
+      filePath: '/data/staged/crop.png',
+      resourceUri: 'paint-studio://staged/crop.png',
+      comment: 'Tighten this spacing',
+      width: 320,
+      height: 180,
+      isSelection: true,
+    });
+    assert.equal(
+      selectionMsg,
+      '[Paint Studio · Selection PNG]\nTighten this spacing\n\nFile: /data/staged/crop.png\nResource: paint-studio://staged/crop.png\nTarget: 320x180 PNG (cropped marquee)'
+    );
+    assertPlainTextEnvelope(selectionMsg);
 
-    // Shift+Enter should NOT preventDefault or submit
-    let shiftDefaultPrevented = false;
-    commentEl.dispatchEvent({
-      type: 'keydown',
-      key: 'Enter',
-      shiftKey: true,
-      isComposing: false,
-      keyCode: 13,
-      preventDefault: () => {
-        shiftDefaultPrevented = true;
+    // Reject markdown formatting tokens explicitly
+    for (const bad of ['### Heading\nBody', '**bold** text', '```png\ncode\n```', 'inline `code`']) {
+      assert.equal(PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE.test(bad), true);
+      assert.throws(() => assertPlainTextEnvelope(bad), /disallowed raw markdown/i);
+    }
+
+    assert.equal(makeStagedCanvasFilename('hero sprite.psd'), 'hero-sprite.png');
+    assert.equal(
+      makeStagedCanvasFilename(null, new Date(2026, 0, 1, 9, 5, 42)),
+      'sketch-090542.png'
+    );
+  });
+
+  test('AgentDock enforces Send/Attach isolation, Attached Banner + Clear, IME-safe shortcuts, and capability gating', async () => {
+    const dom = createMockDom();
+    globalThis.document = dom.document;
+    const dockEls = dom.createDockContainer();
+
+    const selectionListeners = [];
+    let currentSelection = null;
+    const compositeCanvas = dom.createElement('canvas');
+    compositeCanvas.width = 800;
+    compositeCanvas.height = 600;
+
+    const fakeEngine = {
+      width: 800,
+      height: 600,
+      displayCanvas: compositeCanvas,
+      getCompositeCanvas: () => compositeCanvas,
+      getActiveSelection: () => currentSelection,
+      addHistoryChangeListener: () => {},
+      addLayerChangeListener: () => {},
+      addSelectionChangeListener: (fn) => selectionListeners.push(fn),
+    };
+
+    const calls = { send: [], attach: [], clear: 0 };
+    let currentCaps = { message: { text: {} }, updateModelContext: { text: {}, resourceLink: {} } };
+
+    const dock = new AgentDock(fakeEngine, dockEls.container, {
+      getCapabilities: () => currentCaps,
+      getDocumentName: () => 'hero-wireframe.psd',
+      stagePng: async (_blob, filename) => ({
+        stagedId: 's1',
+        resourceUri: `paint-studio://staged/${filename}`,
+        filePath: `/plugin-data/staged/${filename}`,
+        filename,
+        mimeType: 'image/png',
+        size: 128,
+      }),
+      sendMessage: async (text, opts) => {
+        calls.send.push({ text, opts });
+      },
+      attachContext: async (opts) => {
+        calls.attach.push(opts);
+      },
+      clearContext: async () => {
+        calls.clear += 1;
       },
     });
-    assert.equal(shiftDefaultPrevented, false);
-    assert.equal(confirmed, null);
 
-    // IME composing (isComposing or Safari keyCode 229) should NOT submit
-    for (const imeProps of [
+    // Context tray should render live Canvas chip and no Selection chip yet
+    assert.ok(dom.document.getElementById('dock-chip-canvas'));
+    assert.equal(dom.document.getElementById('dock-chip-selection'), null);
+    assert.equal(dockEls.banner.hidden, true);
+
+    // 1. Send MUST call sendMessage and NEVER call attachContext (updateModelContext)
+    dockEls.input.value = 'Adjust sidebar padding';
+    dockEls.sendBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(calls.send.length, 1);
+    assert.equal(calls.attach.length, 0, 'Send must NEVER call updateModelContext');
+    assert.match(calls.send[0].text, /^\[Paint Studio · Canvas PNG\]/);
+    assert.match(calls.send[0].text, /Adjust sidebar padding/);
+    assert.match(calls.send[0].text, /Target: 800x600 PNG \(flattened visible layers\)/);
+    assertPlainTextEnvelope(calls.send[0].text);
+    assert.equal(dockEls.input.value, '');
+    assert.equal(dockEls.banner.hidden, true);
+
+    // 2. Attach MUST call attachContext, show Attached Banner, and NOT call sendMessage
+    dockEls.input.value = 'Keep this for my next prompt';
+    dockEls.attachBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(calls.attach.length, 1);
+    assert.equal(calls.send.length, 1, 'Attach must NOT fire sendMessage');
+    assert.match(calls.attach[0].text, /^\[Paint Studio · Canvas PNG\]/);
+    assertPlainTextEnvelope(calls.attach[0].text);
+    assert.equal(dockEls.banner.hidden, false, 'Attached Banner must appear after Attach');
+    assert.match(dockEls.bannerLabel.textContent, /Canvas 800×600 PNG/);
+
+    // 3. Clear button calls clearContext and hides Attached Banner
+    dockEls.clearBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(calls.clear, 1);
+    assert.equal(dockEls.banner.hidden, true);
+
+    // 4. IME composition blocks Cmd+Enter; non-composing Cmd+Enter sends; Shift+Cmd+Enter attaches
+    dockEls.input.value = 'IME test';
+    for (const ime of [
       { isComposing: true, keyCode: 13 },
       { isComposing: false, keyCode: 229 },
     ]) {
-      let imePrevented = false;
-      commentEl.dispatchEvent({
+      dockEls.input.dispatchEvent({
         type: 'keydown',
         key: 'Enter',
+        metaKey: true,
         shiftKey: false,
-        ...imeProps,
-        preventDefault: () => {
-          imePrevented = true;
-        },
+        ...ime,
+        preventDefault() {},
       });
-      assert.equal(imePrevented, false);
-      assert.equal(confirmed, null);
     }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.send.length, 1, 'IME composing must not submit');
 
-    // Plain Enter submits comment and closes dialog
-    let enterPrevented = false;
-    commentEl.dispatchEvent({
+    dockEls.input.dispatchEvent({
       type: 'keydown',
       key: 'Enter',
-      shiftKey: false,
+      metaKey: true,
+      shiftKey: true,
       isComposing: false,
       keyCode: 13,
-      preventDefault: () => {
-        enterPrevented = true;
-      },
+      preventDefault() {},
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(calls.attach.length, 2, 'Shift+Cmd+Enter must attach');
 
-    assert.equal(enterPrevented, true);
-    assert.deepEqual(confirmed, {
-      sessionId: 'session-abc-123',
-      comment: 'Fix this button spacing',
-    });
-    assert.equal(dom.getElementById('send-chat-comment'), null, 'modal should close after submit');
+    // 5. Selection chip appears when marquee is active
+    currentSelection = { x: 10, y: 10, width: 200, height: 120 };
+    selectionListeners.forEach((fn) => fn(currentSelection));
+    assert.ok(dom.document.getElementById('dock-chip-selection'));
 
-    // Failed send preserves comment and keeps modal open
-    const failingModal = new ConversationModal();
-    failingModal.open('send', 'standalone', async () => {
-      throw new Error('Network error');
-    });
-    const failInput = dom.getElementById('input-conversation-id');
-    const failComment = dom.getElementById('send-chat-comment');
-    assert.equal(failInput.value, '', 'standalone must not prefill session input');
-    assert.equal(failInput.focused, true, 'missing session must focus conversation ID input');
+    // 6. Strict capability gating
+    currentCaps = { updateModelContext: { text: {} } };
+    dock.syncCapabilities();
+    assert.equal(dockEls.container.hidden, false);
+    assert.equal(dockEls.attachBtn.hidden, false);
+    assert.equal(dockEls.sendBtn.hidden, true);
 
-    failInput.value = 'session-retry-1';
-    failComment.value = 'Keep my unsent explanation';
-    failComment.dispatchEvent({
-      type: 'keydown',
-      key: 'Enter',
-      shiftKey: false,
-      isComposing: false,
-      keyCode: 13,
-      preventDefault: () => {},
-    });
-    await new Promise((r) => setTimeout(r, 10));
-
-    assert.ok(dom.getElementById('send-chat-comment'), 'modal must stay open when send fails');
-    assert.equal(dom.getElementById('send-chat-comment').value, 'Keep my unsent explanation');
-    failingModal.close();
-
-    // Restore globals
-    Object.assign(globalThis, originalGlobals);
+    currentCaps = {};
+    dock.syncCapabilities();
+    assert.equal(dockEls.container.hidden, true, 'Dock hides completely when host has neither capability');
   });
 });

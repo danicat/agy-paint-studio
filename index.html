@@ -6,7 +6,7 @@
  you may not use this file except in compliance with the License.
  You may obtain a copy of the License at
 
-     http://www.apache.org/licenses/LICENSE-2.0
+     https://www.apache.org/licenses/LICENSE-2.0
 
  Unless required by applicable law or agreed to in writing, software
  distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,38 +15,42 @@
  limitations under the License.
 -->
 
-<html lang="en">
+<html lang="en" data-theme-source="host">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>Paint Studio</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
 </head>
-<body class="studio-container studio-mode-preview">
-  <div id="app" class="studio-container studio-mode-preview">
-    <div id="app-root" class="studio-container studio-mode-preview">
-      <!-- Top Header -->
-      <header id="header-bar"></header>
+<body class="studio-container">
+  <div id="app" class="studio-container">
+    <div id="app-root" class="studio-shell">
+      <!-- Zone 1: Compact Single-Row Top Bar (40px) -->
+      <header id="header-bar" class="zone-top"></header>
 
-      <!-- Contextual Property Bar -->
-      <div id="property-bar"></div>
+      <!-- Zone 2: Progressive Contextual Strip (34px Tool Properties + Collapsible Local Gemini Refine) -->
+      <section id="zone-strip" class="zone-strip-wrap" aria-label="Tool controls">
+        <div id="property-bar" class="zone-strip"></div>
+        <div id="ai-refine-bar" class="ai-refine-strip" hidden></div>
+      </section>
 
-      <!-- Workspace Body -->
-      <div id="workspace-body">
-        <!-- Left Toolbar Palette -->
-        <aside id="toolbar-container"></aside>
-
-        <!-- Center Viewport Canvas -->
-        <main id="canvas-viewport-container"></main>
-
-        <!-- Right Layer Panel -->
-        <aside id="layers-container"></aside>
+      <!-- Zone 3: Unoccluded Main Stage (Left Vertical Palette + Canvas + Inline Drawers) -->
+      <div id="workspace-body" class="zone-stage">
+        <aside id="toolbar-container" class="vertical-palette"></aside>
+        <main id="canvas-viewport-container" class="canvas-viewport-container"></main>
+        <aside id="layers-container" class="stage-drawer layers-drawer" hidden></aside>
+        <aside id="canvas-drawer" class="stage-drawer canvas-drawer" hidden></aside>
+        <aside id="files-drawer" class="stage-drawer files-drawer" hidden></aside>
+        <aside id="save-drawer" class="stage-drawer save-drawer" hidden></aside>
       </div>
 
-      <!-- Bottom AI Refinement Bar (Shared across Preview & Full Modes) -->
-      <footer id="ai-refine-bar" class="ai-refine-bar"></footer>
+      <!-- Zone 4: Unified Bottom Agent Dock (Exclusive to Main Coding Agent) -->
+      <footer id="agent-dock" class="zone-dock" aria-label="Agent handoff dock"></footer>
     </div>
   </div>
+
+  <!-- Persistent Screen-Reader Status Region -->
+  <div id="studio-live-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script type="module" src="/src/main.ts"></script>
 </body>

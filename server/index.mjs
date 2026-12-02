@@ -1,1106 +1,880 @@
-// Copyright 2026 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { SidecarApp, Response } from 'sidecar_sdk';
+import { z } from 'zod';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  getUiCapability,
+  registerAppTool,
+  registerAppResource,
+  RESOURCE_MIME_TYPE,
+} from '@modelcontextprotocol/ext-apps/server';
 import { GeminiRefineService } from './services/gemini.mjs';
+import { createLogger } from './lib/logger.mjs';
+import { startLoopbackServer } from './lib/loopback.mjs';
+import {
+  ALLOWED_READ_EXTENSIONS,
+  DraftStore,
+  MAX_STAGE_BYTES,
+  PreferencesStore,
+  StagedStore,
+  buildAllowedFilesystemRoots,
+  createAppError,
+  expandInputPath,
+  isBlockedSystemPath,
+  listBrowseDirectory,
+  parseFileUriOrPath,
+  resolveDataDir,
+  validateTargetPath,
+} from './lib/storage.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const pluginRoot = path.resolve(__dirname, '..');
-const distPath = path.join(pluginRoot, 'dist');
 
-const SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
-const ALLOWED_ARTIFACT_EXTENSIONS = new Set([
-  '.psd',
-  '.png',
-  '.jpg',
-  '.jpeg',
-  '.webp',
-  '.svg',
-  '.gif',
-]);
+export const APP_URI = 'ui://paint-studio/app.html';
+export const MAX_UI_HTML_BYTES = 10 * 1024 * 1024;
+export const SEP_2577_LIST_ROOTS_REMOVAL_VERSION = '2026-07-28';
 
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.psd': 'image/vnd.adobe.photoshop',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.ico': 'image/x-icon',
-};
-
-function createHttpError(message, statusCode) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  return err;
+/**
+ * SEP-2577 guard: skip MCP `roots/list` when the negotiated protocol version
+ * is >= 2026-07-28 (where ListRoots is deprecated/removed).
+ */
+export function shouldQueryListRoots(protocolVersion) {
+  if (typeof protocolVersion !== 'string' || !protocolVersion.trim()) {
+    return true;
+  }
+  return protocolVersion.trim() < SEP_2577_LIST_ROOTS_REMOVAL_VERSION;
 }
 
-function withErrorHandling(handler) {
-  return async (data) => {
-    try {
-      return await handler(data || {});
-    } catch (err) {
-      let statusCode = err.statusCode || 500;
-      if (!err.statusCode) {
-        const msg = err.message || '';
-        if (msg.includes('timed out')) {
-          statusCode = 504;
-        } else if (msg.includes('Access denied') || msg.includes('Illegal filename')) {
-          statusCode = 400;
-        } else if (msg.includes('not found') || msg.includes('Not found')) {
-          statusCode = 404;
-        } else if (
-          msg.includes('Invalid') ||
-          msg.includes('Missing') ||
-          msg.includes('Unsupported') ||
-          msg.includes('Malformed')
-        ) {
-          statusCode = 400;
-        } else if (msg.includes('Authentication failed')) {
-          statusCode = 401;
-        }
-      }
-      console.error(`[agy-paint] API error (${statusCode}):`, err.message);
-      return new Response(JSON.stringify({ error: err.message, statusCode }), {
-        contentType: 'application/json; charset=utf-8',
-        status: statusCode,
-      });
-    }
-  };
-}
-
-// Determine Antigravity app data directory portably with fail-fast validation
-export function getAppDataDir() {
-  if (process.env.ANTIGRAVITY_APP_DATA_DIR) {
-    const envDir = process.env.ANTIGRAVITY_APP_DATA_DIR.trim();
-    if (!fs.existsSync(envDir)) {
-      throw createHttpError(
-        `Configured ANTIGRAVITY_APP_DATA_DIR does not exist: "${envDir}"`,
-        500
-      );
-    }
-    return path.resolve(envDir);
-  }
-
-  const home = os.homedir();
-  const candidates = [
-    path.join(home, '.gemini', 'antigravity'),
-    path.join(home, 'Library', 'Application Support', 'Antigravity'),
-    path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'Antigravity'),
-    path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'Antigravity'),
-    path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Antigravity'),
-  ];
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  const geminiRoot = path.join(home, '.gemini');
-  if (fs.existsSync(geminiRoot)) {
-    const entries = fs.readdirSync(geminiRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        const candidateDir = path.join(geminiRoot, entry.name);
-        if (fs.existsSync(path.join(candidateDir, 'brain'))) {
-          return candidateDir;
-        }
-      }
-    }
-  }
-
-  throw createHttpError(
-    'Antigravity app data directory not found. Set ANTIGRAVITY_APP_DATA_DIR to a valid directory.',
-    500
-  );
-}
-
-export function validateSessionId(sessionId) {
-  if (!sessionId || typeof sessionId !== 'string' || !SESSION_ID_REGEX.test(sessionId)) {
-    throw createHttpError(
-      `Invalid or missing session_id: "${sessionId}". Must match ${SESSION_ID_REGEX}.`,
-      400
-    );
-  }
-  return sessionId;
-}
-
-// Resolve session brain directory with strict existence check (fail-fast 404 for unknown sessions)
-export function resolveSessionBrainDir(sessionId) {
-  validateSessionId(sessionId);
-  const appDataDir = getAppDataDir();
-  const brainDir = path.join(appDataDir, 'brain');
-  const sessionDir = path.join(brainDir, sessionId);
-
-  if (sessionId === 'standalone') {
-    if (!fs.existsSync(sessionDir)) {
-      fs.mkdirSync(sessionDir, { recursive: true });
-    }
-    return sessionDir;
-  }
-
-  if (!fs.existsSync(sessionDir) || !fs.statSync(sessionDir).isDirectory()) {
-    throw createHttpError(
-      `Session brain directory not found for session_id "${sessionId}" at "${sessionDir}".`,
-      404
-    );
-  }
-
-  return sessionDir;
-}
-
-// Discover recent Antigravity session IDs from brain directories
-function getRecentSessions() {
-  const appData = getAppDataDir();
-  const brainDir = path.join(appData, 'brain');
-  if (!fs.existsSync(brainDir)) {
-    return [];
-  }
-
-  const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-  const list = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'tempmediaStorage') {
-      continue;
-    }
-    const id = entry.name;
-    if (!SESSION_ID_REGEX.test(id)) {
-      continue;
-    }
-    const sessionPath = path.join(brainDir, id);
-    const transcriptPath = path.join(sessionPath, '.system_generated', 'logs', 'transcript.jsonl');
-    const targetPath = fs.existsSync(transcriptPath) ? transcriptPath : sessionPath;
-    const stat = fs.statSync(targetPath);
-    list.push({
-      id,
-      title: `Session ${id.slice(0, 8)}`,
-      updatedAt: new Date(stat.mtimeMs).toISOString(),
-      mtimeMs: stat.mtimeMs,
-    });
-  }
-
-  list.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return list.slice(0, 20).map(({ id, title, updatedAt }) => ({ id, title, updatedAt }));
-}
-
-function getActiveSessionId() {
-  if (process.env.ANTIGRAVITY_CONVERSATION_ID) {
-    return process.env.ANTIGRAVITY_CONVERSATION_ID;
-  }
-  const recent = getRecentSessions();
-  return recent.length > 0 ? recent[0].id : null;
-}
-
-function validateArtifactRelativePath(relPath, { allowReadSystemGeneratedMedia = false } = {}) {
-  if (!relPath || typeof relPath !== 'string' || !relPath.trim()) {
-    throw createHttpError('Missing or empty artifact filename/path.', 400);
-  }
-  if (relPath.includes('\0')) {
-    throw createHttpError('Invalid artifact filename: null byte detected.', 400);
-  }
-  if (path.isAbsolute(relPath) || relPath.startsWith('/') || relPath.startsWith('\\')) {
-    throw createHttpError(`Invalid artifact filename "${relPath}": must be a relative path.`, 400);
-  }
-
-  const normalized = relPath.replace(/\\/g, '/');
-  const segments = normalized.split('/');
-  if (relPath.includes('..') || segments.some((seg) => seg === '..' || seg === '.')) {
-    throw createHttpError(
-      `Access denied: path traversal sequence ".." is not allowed in "${relPath}".`,
-      400
-    );
-  }
-
-  if (!allowReadSystemGeneratedMedia) {
-    if (
-      normalized === '.system_generated' ||
-      normalized.startsWith('.system_generated/') ||
-      segments.includes('.system_generated')
-    ) {
-      throw createHttpError(
-        `Access denied: writing into ".system_generated" is forbidden ("${relPath}").`,
-        400
-      );
-    }
-  } else if (
-    normalized === '.system_generated' ||
-    normalized.startsWith('.system_generated/logs') ||
-    normalized.startsWith('.system_generated/messages')
-  ) {
-    throw createHttpError(
-      `Access denied: access to internal logs or messages in ".system_generated" is forbidden ("${relPath}").`,
-      400
-    );
-  }
-
-  const ext = path.extname(relPath).toLowerCase();
-  if (!ALLOWED_ARTIFACT_EXTENSIONS.has(ext)) {
-    throw createHttpError(
-      `Unsupported file extension "${ext}" for "${relPath}". Allowed extensions: ${Array.from(ALLOWED_ARTIFACT_EXTENSIONS).join(', ')}.`,
-      400
-    );
-  }
-
-  return { normalized, ext };
-}
-
-function scanConversationMedia(sessionDir) {
-  if (!fs.existsSync(sessionDir)) {
-    return [];
-  }
-  const realSessionDir = fs.realpathSync(sessionDir);
-  const results = [];
-
-  function walk(currentDir, relPrefix = '', source = 'Artifact') {
-    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (
-        entry.name === 'node_modules' ||
-        entry.name === '.git' ||
-        (relPrefix === '.system_generated' &&
-          (entry.name === 'logs' || entry.name === 'messages'))
-      ) {
-        continue;
-      }
-      const fullPath = path.join(currentDir, entry.name);
-      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-
-      let realEntryPath;
-      try {
-        realEntryPath = fs.realpathSync(fullPath);
-      } catch (err) {
-        console.warn(`[agy-paint] Skipping unresolvable entry "${fullPath}": ${err.message}`);
-        continue;
-      }
-
-      if (
-        realEntryPath !== realSessionDir &&
-        !realEntryPath.startsWith(realSessionDir + path.sep)
-      ) {
-        console.warn(`[agy-paint] Skipping symlink outside session directory: "${fullPath}"`);
-        continue;
-      }
-
-      const stat = fs.statSync(realEntryPath);
-      if (stat.isDirectory()) {
-        if (entry.name === '.user_uploaded') {
-          walk(fullPath, relPath, 'User Upload');
-        } else if (entry.name === '.tempmediaStorage') {
-          walk(fullPath, relPath, 'Temp Media');
-        } else if (entry.name === '.system_generated') {
-          walk(fullPath, relPath, 'Step Media');
-        } else if (!entry.name.startsWith('.')) {
-          walk(fullPath, relPath, source);
-        }
-      } else if (stat.isFile()) {
-        const ext = path.extname(entry.name).toLowerCase();
-        if (ALLOWED_ARTIFACT_EXTENSIONS.has(ext)) {
-          results.push({
-            filename: relPath,
-            displayName: entry.name,
-            source,
-            size: stat.size,
-            modifiedTime: stat.mtimeMs,
-            ext,
-          });
-        }
-      }
-    }
-  }
-
-  walk(sessionDir);
-  return results.sort((a, b) => b.modifiedTime - a.modifiedTime);
-}
-
-function decodeBase64Payload(payload) {
-  if (!payload || typeof payload !== 'string' || !payload.trim()) {
-    throw createHttpError(
-      'Missing or invalid "data" payload. Expected non-empty base64 string.',
-      400
-    );
-  }
-  const rawBase64 = payload.includes(',') ? payload.split(',')[1] : payload;
-  return Buffer.from(rawBase64, 'base64');
-}
-
-function expandFsInputPath(rawPath, homeDir, { allowFileUri = false } = {}) {
-  const trimmed = rawPath.trim();
-  if (trimmed === '~') return homeDir;
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(homeDir, trimmed.slice(2));
-  }
-  if (allowFileUri && trimmed.startsWith('file://')) {
-    return fileURLToPath(trimmed);
-  }
-  return trimmed;
-}
-
-function resolveSafeSessionPath(sessionDir, filename) {
-  const targetPath = path.resolve(sessionDir, filename);
-  if (targetPath !== sessionDir && !targetPath.startsWith(sessionDir + path.sep)) {
-    throw createHttpError(
-      'Access denied: path traversal attempt outside session directory.',
-      400
-    );
-  }
-  return {
-    targetPath,
-    realSessionDir: fs.realpathSync(sessionDir),
-  };
-}
-
-function validateFsTargetPath(targetPath, homeDir, data, { forbidAllSystemGenerated = false } = {}) {
-  const ext = path.extname(targetPath).toLowerCase();
-  if (!ALLOWED_ARTIFACT_EXTENSIONS.has(ext)) {
-    throw createHttpError(
-      `Unsupported file extension "${ext}". Allowed extensions: ${Array.from(ALLOWED_ARTIFACT_EXTENSIONS).join(', ')}.`,
-      400
-    );
-  }
-
-  const segments = targetPath.split(path.sep);
-  const sysGenIdx = segments.indexOf('.system_generated');
-  if (sysGenIdx !== -1) {
-    if (forbidAllSystemGenerated) {
-      throw createHttpError(
-        'Access denied: writing into ".system_generated" is forbidden.',
-        400
-      );
-    }
-    const nextSeg = segments[sysGenIdx + 1];
-    if (nextSeg === 'logs' || nextSeg === 'messages') {
-      throw createHttpError(
-        'Access denied: reading internal logs or messages from ".system_generated" is forbidden.',
-        400
-      );
-    }
-  }
-
-  const { isWithinAllowedRoot } = buildAllowedFilesystemRoots(homeDir, data);
-  if (!isWithinAllowedRoot(targetPath)) {
-    throw createHttpError(
-      `Access denied: target path "${targetPath}" must be within your home, workspace, or temp directory.`,
-      403
-    );
-  }
-
-  return { ext, isWithinAllowedRoot };
-}
-
-function parseWorkspaceUri(uri) {
-  if (typeof uri !== 'string' || !uri.trim()) return null;
-  const trimmed = uri.trim();
-  if (trimmed.startsWith('file://')) {
-    return path.resolve(fileURLToPath(trimmed));
-  }
-  return null;
-}
-
-export function extractWorkspaceUris(data = {}) {
-  const collected = [];
-  const pushUri = (val) => {
-    if (typeof val === 'string' && val.trim()) {
-      collected.push(val.trim());
-    }
-  };
-
-  pushUri(data.workspace_uri);
-  pushUri(data.workspaceUri);
-  if (Array.isArray(data.workspaceUris)) {
-    for (const uri of data.workspaceUris) {
-      pushUri(uri);
-    }
-  }
-
-  if (
-    data.workspace_uris !== undefined &&
-    data.workspace_uris !== null &&
-    String(data.workspace_uris).trim() !== ''
-  ) {
-    if (Array.isArray(data.workspace_uris)) {
-      for (const uri of data.workspace_uris) {
-        pushUri(uri);
-      }
-    } else if (typeof data.workspace_uris === 'string') {
-      let parsed;
-      try {
-        parsed = JSON.parse(data.workspace_uris);
-      } catch {
-        throw createHttpError(
-          'Malformed "workspace_uris" parameter: expected a JSON array of file:// URIs.',
-          400
-        );
-      }
-      if (!Array.isArray(parsed)) {
-        throw createHttpError(
-          'Malformed "workspace_uris" parameter: expected a JSON array of file:// URIs.',
-          400
-        );
-      }
-      for (const uri of parsed) {
-        pushUri(uri);
-      }
-    } else {
-      throw createHttpError(
-        'Malformed "workspace_uris" parameter: expected a JSON array of file:// URIs.',
-        400
-      );
-    }
-  }
-
-  return Array.from(new Set(collected));
-}
-
-export function buildAllowedFilesystemRoots(homeDir, data = {}) {
-  const roots = new Set();
-  const addRoot = (dirPath) => {
-    if (typeof dirPath !== 'string' || !dirPath.trim()) {
-      return;
-    }
-    const resolved = path.resolve(dirPath);
-    roots.add(resolved);
-    try {
-      if (fs.existsSync(resolved)) {
-        roots.add(fs.realpathSync(resolved));
-      }
-    } catch {
-      // ignore if path cannot be realpath-resolved
-    }
-  };
-
-  addRoot(homeDir);
-  addRoot(os.tmpdir());
-  if (process.platform !== 'win32') {
-    addRoot('/tmp');
-  }
-  addRoot(process.cwd());
-  if (process.env.WORKSPACE_ROOT) {
-    addRoot(process.env.WORKSPACE_ROOT);
-  }
-  if (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
-    addRoot(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR);
-  }
-  for (const uri of extractWorkspaceUris(data)) {
-    const parsed = parseWorkspaceUri(uri);
-    if (parsed) {
-      addRoot(parsed);
-    }
-  }
+function resolvePluginVersion() {
   try {
-    addRoot(getAppDataDir());
+    const pkg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf-8'));
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
   } catch {
-    // ignore if appDataDir is not configured
+    // Use default version when bundled outside package root
   }
-
-  const allowedRoots = Array.from(roots);
-  const isWithinAllowedRoot = (candidate) =>
-    allowedRoots.some(
-      (root) => candidate === root || candidate.startsWith(root + path.sep)
-    );
-
-  return { allowedRoots, isWithinAllowedRoot };
+  return '0.4.0';
 }
 
-export function createSidecarApp() {
-  const app = new SidecarApp();
-
-  // ---------------------------------------------------------------------------
-  // Static Pages & Assets (re-read from disk on each request)
-  // ---------------------------------------------------------------------------
-  const serveDistFile = (filename, contentType) => () => {
-    const filePath = path.join(distPath, filename);
-    if (!fs.existsSync(filePath)) {
-      throw createHttpError(
-        `Built frontend ${filename} not found at "${filePath}". Run "npm run build" first.`,
-        500
-      );
+function resolveAppHtmlPath(explicitPath, argv = process.argv.slice(2), env = process.env) {
+  if (explicitPath) return path.resolve(explicitPath);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i].startsWith('--app-html=')) {
+      return path.resolve(argv[i].slice('--app-html='.length));
     }
-    return new Response(fs.readFileSync(filePath, 'utf-8'), {
-      contentType,
-      headers: { 'Cache-Control': 'no-store' },
-    });
-  };
-
-  const serveIndexHtml = serveDistFile('index.html', 'text/html; charset=utf-8');
-  app.page('/', serveIndexHtml);
-  app.page('/index.html', serveIndexHtml);
-  app.page('/app.js', serveDistFile('app.js', 'application/javascript; charset=utf-8'));
-  app.api('/styles.css', serveDistFile('styles.css', 'text/css; charset=utf-8'), 'GET');
-
-  app.api(
-    '/assets/logo.svg',
-    () => {
-      const logoPath = path.join(pluginRoot, 'assets', 'logo.svg');
-      return new Response(fs.readFileSync(logoPath, 'utf-8'), {
-        contentType: 'image/svg+xml',
-      });
-    },
-    'GET'
-  );
-
-  // Register any additional compiled assets in dist/assets/
-  const distAssetsDir = path.join(distPath, 'assets');
-  if (fs.existsSync(distAssetsDir)) {
-    for (const file of fs.readdirSync(distAssetsDir)) {
-      const routePath = `/assets/${file}`;
-      if (routePath === '/assets/logo.svg') {
-        continue;
-      }
-      const ext = path.extname(file).toLowerCase();
-      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-      const fullPath = path.join(distAssetsDir, file);
-      if (ext === '.js' || ext === '.mjs') {
-        app.page(routePath, () => fs.readFileSync(fullPath, 'utf-8'));
-      } else {
-        app.api(
-          routePath,
-          () => new Response(fs.readFileSync(fullPath), { contentType }),
-          'GET'
-        );
-      }
+    if (argv[i] === '--app-html' && i + 1 < argv.length) {
+      return path.resolve(argv[i + 1]);
     }
   }
+  if (env.PAINT_STUDIO_APP_HTML && env.PAINT_STUDIO_APP_HTML.trim()) {
+    return path.resolve(env.PAINT_STUDIO_APP_HTML.trim());
+  }
+  return path.join(pluginRoot, 'dist', 'index.html');
+}
 
-  // ---------------------------------------------------------------------------
-  // API Endpoints
-  // ---------------------------------------------------------------------------
+function loadAppHtml(htmlPath) {
+  if (!fs.existsSync(htmlPath)) {
+    throw new Error(
+      `Paint Studio UI bundle not found at "${htmlPath}". Run "npm run build" first.`
+    );
+  }
+  const html = fs.readFileSync(htmlPath, 'utf-8');
+  const bytes = Buffer.byteLength(html, 'utf-8');
+  if (bytes === 0) {
+    throw new Error(`Paint Studio UI bundle at "${htmlPath}" is empty.`);
+  }
+  if (bytes > MAX_UI_HTML_BYTES) {
+    throw new Error(
+      `Paint Studio UI bundle exceeds 10 MiB limit (${bytes} bytes at "${htmlPath}").`
+    );
+  }
+  return html;
+}
 
-  // 1. GET /api/health
-  app.api(
-    '/api/health',
-    () => ({
-      status: 'ok',
-      port: Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT),
-      uptime: process.uptime(),
-      timestamp: new Date().toISOString(),
-    }),
-    'GET'
+function getSuggestedDirs(stagedDir) {
+  return {
+    stagedDir,
+  };
+}
+
+export async function createPaintStudioMcpServer(options = {}) {
+  const dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDataDir();
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const logger = createLogger(dataDir);
+  const prefsStore = new PreferencesStore(dataDir);
+  const stagedStore = new StagedStore(dataDir);
+  const draftStore = new DraftStore(dataDir);
+  const geminiService = options.geminiService || new GeminiRefineService();
+  const htmlPath = resolveAppHtmlPath(options.appHtmlPath);
+
+  let currentWorkspaceDir = null;
+  let discoveredClientRoots = [];
+  let negotiatedProtocolVersion = '';
+  const explicitWorkspaceRoots = new Set();
+
+  function computeAllowedRoots() {
+    const prefs = prefsStore.read();
+    return buildAllowedFilesystemRoots({
+      dataDir,
+      stagedDir: stagedStore.stagedDir,
+      workspaceRoots: [
+        ...discoveredClientRoots,
+        ...(prefs.lastWorkspace && !isBlockedSystemPath(prefs.lastWorkspace, { rejectBareHome: true })
+          ? [prefs.lastWorkspace]
+          : []),
+      ],
+      workspaceDir: currentWorkspaceDir,
+      explicitRoots: Array.from(explicitWorkspaceRoots),
+    });
+  }
+
+  const mcpServer = new McpServer(
+    {
+      name: 'agy-paint-studio',
+      version: resolvePluginVersion(),
+    },
+    {
+      capabilities: {
+        resources: { listChanged: true },
+        tools: {},
+      },
+    }
   );
 
-  // 2. GET /api/sessions
-  app.api(
-    '/api/sessions',
-    withErrorHandling(() => ({
-      sessions: getRecentSessions(),
-    })),
-    'GET'
-  );
+  // Capture negotiated protocol version for SEP-2577 ListRoots guard
+  const origOnInitialize = mcpServer.server._oninitialize.bind(mcpServer.server);
+  mcpServer.server._oninitialize = async (request) => {
+    const result = await origOnInitialize(request);
+    negotiatedProtocolVersion =
+      result?.protocolVersion || request?.params?.protocolVersion || '';
+    return result;
+  };
 
-  // 3. GET /api/session/active
-  app.api(
-    '/api/session/active',
-    withErrorHandling(() => ({
-      sessionId: getActiveSessionId(),
-    })),
-    'GET'
-  );
+  mcpServer.server.oninitialized = () => {
+    const uiCap = getUiCapability(mcpServer.server.getClientCapabilities());
+    const supportsMcpAppUi = Boolean(uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
+    logger.info(
+      `MCP client initialized (protocolVersion=${negotiatedProtocolVersion || 'unknown'}, mcpAppsUi=${supportsMcpAppUi})`
+    );
+  };
 
-  // 4. GET /api/artifacts
-  app.api(
-    '/api/artifacts',
-    withErrorHandling((data) => {
-      const sessionId = data.session_id || data.sessionId;
-      const sessionDir = resolveSessionBrainDir(sessionId);
-      const media = scanConversationMedia(sessionDir);
-      return { artifacts: media, media };
-    }),
-    'GET'
-  );
-
-  // 5. GET /api/artifact
-  app.api(
-    '/api/artifact',
-    withErrorHandling((data) => {
-      const sessionId = data.session_id || data.sessionId;
-      const filename = data.filename || data.path;
-      const sessionDir = resolveSessionBrainDir(sessionId);
-      const { ext } = validateArtifactRelativePath(filename, {
-        allowReadSystemGeneratedMedia: true,
-      });
-
-      const { targetPath, realSessionDir } = resolveSafeSessionPath(sessionDir, filename);
-
-      const lstat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
-      if (!lstat) {
-        throw createHttpError(`Artifact file not found: "${filename}"`, 404);
-      }
-
-      let realTargetPath;
-      try {
-        realTargetPath = fs.realpathSync(targetPath);
-      } catch (err) {
-        throw createHttpError(
-          `Access denied: unable to resolve real path for "${filename}": ${err.message}`,
-          400
-        );
-      }
-
-      if (!realTargetPath.startsWith(realSessionDir + path.sep)) {
-        throw createHttpError(
-          'Access denied: resolved artifact path escapes session directory.',
-          400
-        );
-      }
-
-      const stat = fs.statSync(realTargetPath);
-      if (!stat.isFile()) {
-        throw createHttpError(`Artifact path is not a regular file: "${filename}"`, 400);
-      }
-
-      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-      const headers = {
-        'Cache-Control': 'no-cache',
-        'X-Content-Type-Options': 'nosniff',
-      };
-      if (ext === '.svg') {
-        headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
-      }
-
-      const fileData = fs.readFileSync(realTargetPath);
-      return new Response(fileData, { contentType, status: 200, headers });
-    }),
-    'GET'
-  );
-
-  // 6. POST /api/artifact
-  app.api(
-    '/api/artifact',
-    withErrorHandling((data) => {
-      const sessionId = data.session_id || data.sessionId;
-      const filename = data.filename || data.path;
-      const buffer = decodeBase64Payload(data.data ?? data.image);
-
-      const sessionDir = resolveSessionBrainDir(sessionId);
-      validateArtifactRelativePath(filename);
-
-      const { targetPath, realSessionDir } = resolveSafeSessionPath(sessionDir, filename);
-      const targetDir = path.dirname(targetPath);
-
-      let existingAncestor = targetDir;
-      while (!fs.existsSync(existingAncestor)) {
-        const parent = path.dirname(existingAncestor);
-        if (parent === existingAncestor) break;
-        existingAncestor = parent;
-      }
-      const realAncestor = fs.realpathSync(existingAncestor);
-      if (
-        realAncestor !== realSessionDir &&
-        !realAncestor.startsWith(realSessionDir + path.sep)
-      ) {
-        throw createHttpError(
-          'Access denied: target ancestor directory escapes session directory.',
-          400
-        );
-      }
-
-      if (!fs.existsSync(targetDir)) {
-        fs.mkdirSync(targetDir, { recursive: true });
-      }
-
-      const realParentDir = fs.realpathSync(targetDir);
-      if (
-        realParentDir !== realSessionDir &&
-        !realParentDir.startsWith(realSessionDir + path.sep)
-      ) {
-        throw createHttpError(
-          'Access denied: target parent directory escapes session directory.',
-          400
-        );
-      }
-
-      const existingLstat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
-      if (existingLstat) {
-        let realExisting;
+  const loopback = await startLoopbackServer({
+    stagedStore,
+    draftStore,
+    getAllowedRoots: computeAllowedRoots,
+    geminiService,
+    logger,
+    onStaged: () => {
+      if (mcpServer.isConnected()) {
         try {
-          realExisting = fs.realpathSync(targetPath);
+          mcpServer.sendResourceListChanged();
         } catch (err) {
-          throw createHttpError(
-            `Access denied: invalid existing symlink at "${filename}": ${err.message}`,
-            400
-          );
-        }
-        if (!realExisting.startsWith(realSessionDir + path.sep)) {
-          throw createHttpError(
-            'Access denied: target file symlink points outside session directory.',
-            400
-          );
+          logger.warn('Failed to send resource list changed notification', err);
         }
       }
+    },
+  });
 
-      fs.writeFileSync(targetPath, buffer);
-      return { success: true, filename, path: targetPath };
-    }),
-    'POST'
-  );
+  // Only connectDomains is needed; authenticated fetch() renders images via blob: URLs
+  const uiResourceMeta = {
+    ui: {
+      prefersBorder: false,
+      csp: {
+        connectDomains: [loopback.origin],
+      },
+    },
+  };
 
-  // 7. GET /api/fs/info
-  app.api(
-    '/api/fs/info',
-    withErrorHandling((data) => {
-      const homeDir = os.homedir();
-      const downloadsDir = path.join(homeDir, 'Downloads');
-      const desktopDir = path.join(homeDir, 'Desktop');
+  async function resolveWorkspaceContext(explicitWorkspaceDir) {
+    const prefs = prefsStore.read();
 
-      const hostWorkspaceDir = parseWorkspaceUri(data.workspace_uri || data.workspaceUri);
-      const workspaceDir =
-        hostWorkspaceDir ||
-        (process.env.WORKSPACE_ROOT ? path.resolve(process.env.WORKSPACE_ROOT) : process.cwd());
-
-      const sessionId = data.session_id || data.sessionId;
-      let sessionDir = null;
-      if (sessionId && SESSION_ID_REGEX.test(sessionId)) {
-        try {
-          sessionDir = resolveSessionBrainDir(sessionId);
-        } catch {
-          sessionDir = null;
-        }
-      }
-
-      const defaultDir = fs.existsSync(downloadsDir) ? downloadsDir : homeDir;
-      return {
-        defaultDir,
-        downloadsDir,
-        desktopDir,
-        homeDir,
-        workspaceDir,
-        sessionDir,
-      };
-    }),
-    'GET'
-  );
-
-  // 8. POST /api/fs/save
-  app.api(
-    '/api/fs/save',
-    withErrorHandling((data) => {
-      const { directory, filename, filePath } = data;
-      const buffer = decodeBase64Payload(data.data ?? data.image);
-      const homeDir = os.homedir();
-
-      let targetPath;
-      if (
-        typeof directory === 'string' &&
-        directory.trim() &&
-        typeof filename === 'string' &&
-        filename.trim()
-      ) {
-        if (
-          filename.includes('\0') ||
-          filename.includes('/') ||
-          filename.includes('\\') ||
-          filename === '.' ||
-          filename === '..'
-        ) {
-          throw createHttpError(
-            `Invalid filename "${filename}": must be a single file name without directory separators.`,
-            400
-          );
-        }
-        if (directory.includes('\0')) {
-          throw createHttpError('Invalid directory path: null byte detected.', 400);
-        }
-        targetPath = path.join(path.resolve(expandFsInputPath(directory, homeDir)), filename.trim());
-      } else if (typeof filePath === 'string' && filePath.trim()) {
-        if (filePath.includes('\0')) {
-          throw createHttpError('Invalid filePath: null byte detected.', 400);
-        }
-        targetPath = path.resolve(expandFsInputPath(filePath, homeDir));
-      } else {
-        throw createHttpError(
-          'Missing target location: provide either ("directory" and "filename") or "filePath".',
-          400
-        );
-      }
-
-      const { isWithinAllowedRoot } = validateFsTargetPath(targetPath, homeDir, data, {
-        forbidAllSystemGenerated: true,
-      });
-
-      const targetDir = path.dirname(targetPath);
-      if (!fs.existsSync(targetDir)) {
-        fs.mkdirSync(targetDir, { recursive: true });
-      }
-
-      const realTargetDir = fs.realpathSync(targetDir);
-      if (!isWithinAllowedRoot(realTargetDir)) {
-        throw createHttpError(
-          `Access denied: resolved target directory "${realTargetDir}" is outside allowed user directories.`,
+    // 1. Explicit workspaceDir input
+    if (typeof explicitWorkspaceDir === 'string' && explicitWorkspaceDir.trim()) {
+      const resolved = path.resolve(expandInputPath(explicitWorkspaceDir.trim()));
+      if (isBlockedSystemPath(resolved, { rejectBareHome: true })) {
+        throw createAppError(
+          `Access denied: workspace directory "${resolved}" cannot be a protected system root or bare home directory.`,
           403
         );
       }
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        throw createAppError(`Workspace directory does not exist: "${resolved}"`, 400);
+      }
+      const realDir = fs.realpathSync(resolved);
+      if (isBlockedSystemPath(realDir, { rejectBareHome: true })) {
+        throw createAppError(
+          `Access denied: resolved workspace directory "${realDir}" cannot be a protected system root or bare home directory.`,
+          403
+        );
+      }
+      currentWorkspaceDir = realDir;
+      explicitWorkspaceRoots.add(realDir);
+      prefsStore.update({ lastWorkspace: realDir });
+      return {
+        workspaceDir: realDir,
+        workspaceRoots: Array.from(new Set([realDir, ...discoveredClientRoots])),
+        preferences: prefsStore.read(),
+      };
+    }
 
-      if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) {
-        const realExistingTarget = fs.realpathSync(targetPath);
-        if (!isWithinAllowedRoot(realExistingTarget)) {
-          throw createHttpError(
-            `Access denied: existing target symlink "${realExistingTarget}" is outside allowed user directories.`,
+    // 2. MCP client ListRoots (if advertised and protocol version < SEP-2577 removal)
+    const clientCaps = mcpServer.server.getClientCapabilities();
+    if (clientCaps?.roots && mcpServer.isConnected()) {
+      if (!shouldQueryListRoots(negotiatedProtocolVersion)) {
+        logger.info(
+          `Skipping ListRoots under SEP-2577 guard (protocolVersion=${negotiatedProtocolVersion})`
+        );
+      } else {
+        try {
+          const rootsResult = await mcpServer.server.listRoots();
+          const validRoots = [];
+          for (const root of rootsResult?.roots || []) {
+            const parsed = parseFileUriOrPath(root?.uri);
+            if (
+              parsed &&
+              !isBlockedSystemPath(parsed, { rejectBareHome: true }) &&
+              fs.existsSync(parsed) &&
+              fs.statSync(parsed).isDirectory()
+            ) {
+              validRoots.push(parsed);
+            }
+          }
+          discoveredClientRoots = Array.from(new Set(validRoots));
+          if (discoveredClientRoots.length > 0) {
+            currentWorkspaceDir = discoveredClientRoots[0];
+            prefsStore.update({ lastWorkspace: currentWorkspaceDir });
+            return {
+              workspaceDir: currentWorkspaceDir,
+              workspaceRoots: discoveredClientRoots,
+              preferences: prefsStore.read(),
+            };
+          }
+        } catch (err) {
+          logger.warn('Failed to query MCP client ListRoots', err);
+        }
+      }
+    }
+
+    // 3. Persisted lastWorkspace in ${PLUGIN_DATA}
+    if (
+      prefs.lastWorkspace &&
+      !isBlockedSystemPath(prefs.lastWorkspace, { rejectBareHome: true }) &&
+      fs.existsSync(prefs.lastWorkspace) &&
+      fs.statSync(prefs.lastWorkspace).isDirectory()
+    ) {
+      currentWorkspaceDir = prefs.lastWorkspace;
+      return {
+        workspaceDir: currentWorkspaceDir,
+        workspaceRoots: discoveredClientRoots,
+        preferences: prefs,
+      };
+    }
+
+    // 4. No workspace resolved yet; UI presents clean picker
+    return {
+      workspaceDir: null,
+      workspaceRoots: discoveredClientRoots,
+      preferences: prefs,
+    };
+  }
+
+  // Delivered ONLY via visibility: ["app"] paint_studio_get_state — never in model-visible tool results
+  function buildAppOnlyTransferPayload() {
+    return {
+      origin: loopback.origin,
+      token: loopback.token,
+      stageUrl: loopback.stageUrl,
+      openUrl: loopback.openUrl,
+      saveUrl: loopback.saveUrl,
+      draftUrl: loopback.draftUrl,
+      refineUrl: loopback.refineUrl,
+    };
+  }
+
+  // 1. Register ui://paint-studio/app.html resource
+  registerAppResource(
+    mcpServer,
+    'Paint Studio',
+    APP_URI,
+    {
+      description: 'Interactive multi-layer Paint Studio MCP App UI.',
+      _meta: uiResourceMeta,
+    },
+    async () => {
+      const html = loadAppHtml(htmlPath);
+      return {
+        contents: [
+          {
+            uri: APP_URI,
+            mimeType: RESOURCE_MIME_TYPE,
+            text: html,
+            _meta: uiResourceMeta,
+          },
+        ],
+      };
+    }
+  );
+
+  // 2. Register paint-studio://staged/{id} resource template for model access to staged artwork
+  mcpServer.registerResource(
+    'Staged Artwork',
+    new ResourceTemplate('paint-studio://staged/{id}', {
+      list: async () => ({
+        resources: stagedStore.list().map((item) => ({
+          uri: item.resourceUri,
+          name: item.filename,
+          mimeType: item.mimeType,
+          description: `Staged Paint Studio file (${item.size} bytes) at ${item.filePath}`,
+        })),
+      }),
+    }),
+    {
+      description: 'Staged Paint Studio images and PSD files saved under plugin data.',
+    },
+    async (uri, variables) => {
+      const rawId = Array.isArray(variables.id) ? variables.id[0] : variables.id;
+      const item = stagedStore.read(rawId);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: item.mimeType,
+            blob: item.buffer.toString('base64'),
+          },
+        ],
+      };
+    }
+  );
+
+  // 3. Register open_paint_studio (Model + Aux Pane entrypoint; handle-only structuredContent with zero secrets)
+  registerAppTool(
+    mcpServer,
+    'open_paint_studio',
+    {
+      title: 'Paint Studio',
+      description:
+        'Open the interactive multi-layer Paint Studio canvas in the Antigravity side pane. ' +
+        'All parameters are optional: launch with {} for a blank canvas, or pass a file path (.psd, .png, .jpg, .jpeg, .webp) or workspaceDir.',
+      inputSchema: z.object({
+        file: z
+          .string()
+          .optional()
+          .describe('Optional path or file:// URI to a .psd or raster image file to open.'),
+        workspaceDir: z
+          .string()
+          .optional()
+          .describe('Optional workspace directory path or file:// URI for browsing and saving.'),
+        width: z
+          .number()
+          .int()
+          .min(1)
+          .max(8192)
+          .optional()
+          .describe('Initial canvas width in pixels when opening a blank canvas (default 800).'),
+        height: z
+          .number()
+          .int()
+          .min(1)
+          .max(8192)
+          .optional()
+          .describe('Initial canvas height in pixels when opening a blank canvas (default 600).'),
+        asLayer: z
+          .boolean()
+          .optional()
+          .describe('When true and file is provided, insert the image as a new layer.'),
+      }),
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ['model', 'app'],
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [{ type: 'aux_pane', title: 'Paint Studio' }],
+        },
+      },
+    },
+    async (args = {}) => {
+      try {
+        const ws = await resolveWorkspaceContext(args.workspaceDir);
+        const hasExplicitCanvasDims =
+          typeof args.width === 'number' || typeof args.height === 'number';
+
+        let initialFile = null;
+        let initialFileError = null;
+
+        if (typeof args.file === 'string' && args.file.trim()) {
+          const expanded = expandInputPath(args.file.trim());
+          const resolvedFile =
+            !path.isAbsolute(expanded) && ws.workspaceDir
+              ? path.resolve(ws.workspaceDir, expanded)
+              : path.resolve(expanded);
+
+          const { isWithinAllowedRoot } = computeAllowedRoots();
+          const { ext } = validateTargetPath(resolvedFile, isWithinAllowedRoot, {
+            allowedExtensions: ALLOWED_READ_EXTENSIONS,
+            forbidAllSystemGenerated: false,
+          });
+
+          const displayName = path.basename(resolvedFile);
+          if (!fs.existsSync(resolvedFile)) {
+            initialFileError = {
+              statusCode: 404,
+              filePath: resolvedFile,
+              displayName,
+              message: `File not found: "${resolvedFile}"`,
+            };
+          } else {
+            const realFile = fs.realpathSync(resolvedFile);
+            const { ext: realExt } = validateTargetPath(realFile, isWithinAllowedRoot, {
+              allowedExtensions: ALLOWED_READ_EXTENSIONS,
+              forbidAllSystemGenerated: false,
+            });
+            const stat = fs.statSync(realFile);
+            if (!stat.isFile()) {
+              throw createAppError(`Path is not a regular file: "${resolvedFile}"`, 400);
+            }
+            if (stat.size > MAX_STAGE_BYTES) {
+              throw createAppError(
+                `File "${resolvedFile}" exceeds maximum allowed size of ${MAX_STAGE_BYTES} bytes.`,
+                413
+              );
+            }
+            initialFile = {
+              path: realFile,
+              name: path.basename(realFile),
+              ext: realExt || ext,
+              size: stat.size,
+              mtimeMs: stat.mtimeMs,
+              asLayer: Boolean(args.asLayer),
+            };
+            prefsStore.update({ addRecentFile: realFile });
+          }
+        }
+
+        const suggestedDirs = getSuggestedDirs(stagedStore.stagedDir);
+        const updatedPrefs = prefsStore.read();
+        const uiCap = getUiCapability(mcpServer.server.getClientCapabilities());
+        const uiSupported = Boolean(uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
+        const environment =
+          typeof geminiService.getEnvironmentStatus === 'function'
+            ? await geminiService.getEnvironmentStatus()
+            : null;
+
+        const summaryParts = ['Paint Studio opened in the side pane.'];
+        if (initialFile) {
+          summaryParts.push(`Loaded file: ${initialFile.path}`);
+        } else if (initialFileError) {
+          summaryParts.push(`Requested file was not found: ${initialFileError.filePath}`);
+        }
+        if (ws.workspaceDir) {
+          summaryParts.push(`Workspace: ${ws.workspaceDir}`);
+        }
+
+        // Security: never return loopback transfer credentials in model-visible tool results
+        return {
+          content: [{ type: 'text', text: summaryParts.join(' ') }],
+          structuredContent: {
+            workspaceDir: ws.workspaceDir,
+            workspaceRoots: ws.workspaceRoots,
+            suggestedDirs,
+            preferences: updatedPrefs,
+            initialFile,
+            initialFileError,
+            draft: draftStore.getMeta(),
+            environment,
+            uiSupported,
+            canvasDefaults: hasExplicitCanvasDims
+              ? {
+                  width: args.width ?? 800,
+                  height: args.height ?? 600,
+                }
+              : null,
+          },
+        };
+      } catch (err) {
+        logger.error('open_paint_studio failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message || 'Failed to open Paint Studio.' }],
+        };
+      }
+    }
+  );
+
+  // 4. App-only tool: paint_studio_get_state (delivers loopback transfer token strictly to the UI)
+  registerAppTool(
+    mcpServer,
+    'paint_studio_get_state',
+    {
+      title: 'Get Paint Studio State',
+      description: 'Retrieve loopback transfer configuration, workspace roots, draft metadata, and persisted preferences.',
+      inputSchema: z.object({}),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async () => {
+      try {
+        const ws = await resolveWorkspaceContext(undefined);
+        const environment =
+          typeof geminiService.getEnvironmentStatus === 'function'
+            ? await geminiService.getEnvironmentStatus()
+            : null;
+        return {
+          content: [{ type: 'text', text: 'Paint Studio state loaded.' }],
+          structuredContent: {
+            transfer: buildAppOnlyTransferPayload(),
+            workspaceDir: ws.workspaceDir,
+            workspaceRoots: ws.workspaceRoots,
+            suggestedDirs: getSuggestedDirs(stagedStore.stagedDir),
+            preferences: ws.preferences,
+            stagedFiles: stagedStore.list(),
+            draft: draftStore.getMeta(),
+            environment,
+          },
+        };
+      } catch (err) {
+        logger.error('paint_studio_get_state failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message || 'Failed to load state.' }],
+        };
+      }
+    }
+  );
+
+  // 5. App-only tool: paint_studio_save_preferences
+  registerAppTool(
+    mcpServer,
+    'paint_studio_save_preferences',
+    {
+      title: 'Save Paint Studio Preferences',
+      description: 'Persist tool and directory preferences to plugin data storage.',
+      inputSchema: z.object({
+        lastWorkspace: z.string().nullable().optional(),
+        lastSaveDirectory: z.string().nullable().optional(),
+        lastSaveBasename: z.string().nullable().optional(),
+        lastFormat: z.enum(['psd', 'png', 'jpg', 'webp']).nullable().optional(),
+        brushSize: z.number().min(1).max(100).nullable().optional(),
+        brushOpacity: z.number().min(0.01).max(1).nullable().optional(),
+        primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
+        secondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
+        theme: z.enum(['host', 'light', 'dark']).optional(),
+        canvasPreset: z
+          .enum(['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'])
+          .optional(),
+        autosaveDraft: z.boolean().optional(),
+        addRecentFile: z.string().optional(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args = {}) => {
+      try {
+        const sanitizedArgs = { ...args };
+        if (typeof sanitizedArgs.lastWorkspace === 'string' && sanitizedArgs.lastWorkspace.trim()) {
+          const resolvedWs = path.resolve(expandInputPath(sanitizedArgs.lastWorkspace));
+          if (isBlockedSystemPath(resolvedWs, { rejectBareHome: true })) {
+            throw createAppError(
+              `Access denied: lastWorkspace "${resolvedWs}" cannot be a protected system root or bare home directory.`,
+              403
+            );
+          }
+          if (!fs.existsSync(resolvedWs) || !fs.statSync(resolvedWs).isDirectory()) {
+            throw createAppError(`Workspace directory does not exist: "${resolvedWs}"`, 404);
+          }
+          const realWs = fs.realpathSync(resolvedWs);
+          if (isBlockedSystemPath(realWs, { rejectBareHome: true })) {
+            throw createAppError(
+              `Access denied: resolved lastWorkspace "${realWs}" cannot be a protected system root or bare home directory.`,
+              403
+            );
+          }
+          sanitizedArgs.lastWorkspace = realWs;
+        }
+        const updated = prefsStore.update(sanitizedArgs);
+        if (
+          updated.lastWorkspace &&
+          !isBlockedSystemPath(updated.lastWorkspace, { rejectBareHome: true })
+        ) {
+          currentWorkspaceDir = updated.lastWorkspace;
+        }
+        return {
+          content: [{ type: 'text', text: 'Preferences saved.' }],
+          structuredContent: { preferences: updated },
+        };
+      } catch (err) {
+        logger.error('paint_studio_save_preferences failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message || 'Failed to save preferences.' }],
+        };
+      }
+    }
+  );
+
+  // 6. App-only tool: paint_studio_set_workspace
+  registerAppTool(
+    mcpServer,
+    'paint_studio_set_workspace',
+    {
+      title: 'Set Paint Studio Workspace',
+      description: 'Validate and persist an explicit user-selected workspace directory.',
+      inputSchema: z.object({
+        directory: z.string().min(1),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async ({ directory }) => {
+      try {
+        const homeDir = os.homedir();
+        const targetDir = path.resolve(expandInputPath(directory, homeDir));
+        if (isBlockedSystemPath(targetDir, { rejectBareHome: true, homeDir })) {
+          throw createAppError(
+            `Access denied: directory "${targetDir}" cannot be a protected system root or bare home directory.`,
             403
           );
         }
+        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+          throw createAppError(`Workspace directory does not exist: "${targetDir}"`, 404);
+        }
+        const realDir = fs.realpathSync(targetDir);
+        if (isBlockedSystemPath(realDir, { rejectBareHome: true, homeDir })) {
+          throw createAppError(
+            `Access denied: resolved directory "${realDir}" cannot be a protected system root or bare home directory.`,
+            403
+          );
+        }
+        currentWorkspaceDir = realDir;
+        explicitWorkspaceRoots.add(realDir);
+        const preferences = prefsStore.update({ lastWorkspace: realDir });
+        const listing = listBrowseDirectory(realDir, computeAllowedRoots().isWithinAllowedRoot);
+        return {
+          content: [{ type: 'text', text: `Workspace set to ${realDir}` }],
+          structuredContent: {
+            workspaceDir: realDir,
+            preferences,
+            listing,
+          },
+        };
+      } catch (err) {
+        logger.error('paint_studio_set_workspace failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message || 'Failed to set workspace.' }],
+        };
       }
+    }
+  );
 
-      fs.writeFileSync(targetPath, buffer);
-      return {
-        success: true,
-        filename: path.basename(targetPath),
-        path: targetPath,
-        size: buffer.length,
+  // 7. App-only tool: paint_studio_list_files
+  registerAppTool(
+    mcpServer,
+    'paint_studio_list_files',
+    {
+      title: 'List Workspace or Staged Files',
+      description: 'List directories and image/PSD files inside an allowed workspace or plugin data directory.',
+      inputSchema: z.object({
+        directory: z.string().optional(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args = {}) => {
+      try {
+        const ws = await resolveWorkspaceContext(undefined);
+        const suggested = getSuggestedDirs(stagedStore.stagedDir);
+        const targetDir =
+          (typeof args.directory === 'string' && args.directory.trim()) ||
+          ws.workspaceDir ||
+          suggested.stagedDir;
+
+        const { isWithinAllowedRoot } = computeAllowedRoots();
+        const listing = listBrowseDirectory(targetDir, isWithinAllowedRoot);
+        return {
+          content: [{ type: 'text', text: `Listed ${listing.entries.length} items in ${listing.currentDir}` }],
+          structuredContent: {
+            listing,
+            workspaceDir: ws.workspaceDir,
+            workspaceRoots: ws.workspaceRoots,
+            suggestedDirs: suggested,
+            stagedFiles: stagedStore.list(),
+          },
+        };
+      } catch (err) {
+        logger.error('paint_studio_list_files failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message || 'Failed to list files.' }],
+        };
+      }
+    }
+  );
+
+  // 8. App-only tool: paint_studio_refine_image (emits notifications/progress + returns handle-only staged output)
+  registerAppTool(
+    mcpServer,
+    'paint_studio_refine_image',
+    {
+      title: 'Refine Staged Image with Gemini',
+      description: 'Refine a staged Paint Studio image using Gemini, emitting MCP progress updates and staging the output.',
+      inputSchema: z.object({
+        stagedId: z.string().min(1),
+        stylePreset: z.string().optional(),
+        prompt: z.string().optional(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args, extra) => {
+      const progressToken = extra?._meta?.progressToken;
+      const sendProgress = async (progress, message) => {
+        if (progressToken === undefined || progressToken === null) return;
+        if (typeof extra?.sendNotification !== 'function') return;
+        try {
+          await extra.sendNotification({
+            method: 'notifications/progress',
+            params: {
+              progressToken,
+              progress,
+              total: 100,
+              message,
+            },
+          });
+        } catch {
+          // Best-effort progress reporting
+        }
       };
-    }),
-    'POST'
-  );
 
-  // 8b. GET /api/fs/open
-  app.api(
-    '/api/fs/open',
-    withErrorHandling((data) => {
-      const rawFile = data.file || data.filePath || data.path;
-      if (!rawFile || typeof rawFile !== 'string' || !rawFile.trim()) {
-        throw createHttpError('Missing or empty "file" query parameter.', 400);
-      }
-      if (rawFile.includes('\0')) {
-        throw createHttpError('Invalid file path: null byte detected.', 400);
-      }
+      try {
+        await sendProgress(10, 'Loading staged canvas image...');
+        const stagedInput = stagedStore.read(args.stagedId.trim());
 
-      const homeDir = os.homedir();
-      const targetPath = path.resolve(expandFsInputPath(rawFile, homeDir, { allowFileUri: true }));
-      const { ext, isWithinAllowedRoot } = validateFsTargetPath(targetPath, homeDir, data);
+        await sendProgress(30, 'Generating refinement with Gemini...');
+        let currentProgress = 30;
+        const heartbeat = setInterval(() => {
+          if (currentProgress < 85) {
+            currentProgress = Math.min(85, currentProgress + 5);
+            void sendProgress(currentProgress, 'Waiting for Gemini image refinement...');
+          }
+        }, 2500);
+        heartbeat.unref?.();
 
-      if (!fs.existsSync(targetPath)) {
-        throw createHttpError(`File not found: "${targetPath}"`, 404);
-      }
+        let result;
+        try {
+          result = await geminiService.refineImage({
+            image: stagedInput.buffer.toString('base64'),
+            stylePreset: args.stylePreset ?? '',
+            prompt: args.prompt ?? '',
+            signal: extra?.signal,
+          });
+        } finally {
+          clearInterval(heartbeat);
+        }
 
-      const realTargetPath = fs.realpathSync(targetPath);
-      if (!isWithinAllowedRoot(realTargetPath)) {
-        throw createHttpError(
-          `Access denied: resolved file path "${realTargetPath}" is outside allowed user directories.`,
-          403
-        );
-      }
+        await sendProgress(90, 'Staging refined image...');
+        const outBuf = Buffer.from(result.image, 'base64');
+        const mimeType = result.mimeType || 'image/png';
+        const outExt =
+          mimeType === 'image/jpeg' ? '.jpg' : mimeType === 'image/webp' ? '.webp' : '.png';
+        const stagedOut = stagedStore.stageBuffer(outBuf, `ai-refined${outExt}`, mimeType);
 
-      const stat = fs.statSync(realTargetPath);
-      if (!stat.isFile()) {
-        throw createHttpError(`Path is not a regular file: "${targetPath}"`, 400);
-      }
+        if (mcpServer.isConnected()) {
+          try {
+            mcpServer.sendResourceListChanged();
+          } catch (err) {
+            logger.warn('Failed to send resource list changed notification after AI refine', err);
+          }
+        }
 
-      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-      return new Response(fs.readFileSync(realTargetPath), {
-        contentType,
-        status: 200,
-        headers: {
-          'Cache-Control': 'no-cache',
-          'X-Content-Type-Options': 'nosniff',
-        },
-      });
-    }),
-    'GET'
-  );
-
-  // 9. POST /api/ai/refine
-  app.api(
-    '/api/ai/refine',
-    withErrorHandling(async (data) => {
-      const { image, stylePreset, prompt } = data;
-      const geminiService = new GeminiRefineService();
-      const result = await geminiService.refineImage({
-        image,
-        stylePreset: stylePreset ?? undefined,
-        prompt: prompt ?? undefined,
-      });
-
-      return {
-        status: 'ok',
-        image: result.image,
-        mimeType: result.mimeType,
-      };
-    }),
-    'POST'
-  );
-
-  // 10. GET /api/template (Self-contained inline <agent-embed> HTML artifact generator)
-  app.api(
-    '/api/template',
-    withErrorHandling((data) => {
-      const requestedSessionId = data.session_id || data.sessionId || getActiveSessionId() || 'standalone';
-      const sessionId = validateSessionId(requestedSessionId);
-
-      const indexPath = path.join(distPath, 'index.html');
-      const cssPath = path.join(distPath, 'styles.css');
-      const jsPath = path.join(distPath, 'app.js');
-
-      if (!fs.existsSync(indexPath) || !fs.existsSync(cssPath) || !fs.existsSync(jsPath)) {
-        throw createHttpError(
-          `Built frontend assets not found in "${distPath}". Run "npm run build" first.`,
-          500
-        );
-      }
-
-      const rawHtml = fs.readFileSync(indexPath, 'utf-8');
-      const rawCss = fs.readFileSync(cssPath, 'utf-8').replace(/<\/style>/gi, '<\\/style>');
-      const rawJs = fs.readFileSync(jsPath, 'utf-8').replace(/<\/script>/gi, '<\\/script>');
-
-      const port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
-      const token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
-      const baseUrl = `http://127.0.0.1:${port}`;
-
-      const embedConfigJson = JSON.stringify({
-        baseUrl,
-        token,
-        conversationId: sessionId,
-      });
-
-      const inlineBridgeJs = `(function() {
-  const cfg = ${embedConfigJson};
-  window.__STUDIO_EMBED__ = cfg;
-
-  window.addEventListener('message', (event) => {
-    if (event.data && event.data.type === 'theme-change' && event.data.payload && event.data.payload.cssVariables) {
-      for (const [k, v] of Object.entries(event.data.payload.cssVariables)) {
-        document.documentElement.style.setProperty(k, v);
+        await sendProgress(100, 'Refinement complete.');
+        return {
+          content: [{ type: 'text', text: `Refined image staged as ${stagedOut.stagedId}` }],
+          structuredContent: stagedOut,
+        };
+      } catch (err) {
+        logger.error('paint_studio_refine_image failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message || 'AI refinement failed.' }],
+        };
       }
     }
-  });
+  );
 
-  function secureFetch(url, options = {}) {
-    const headers = new Headers(options.headers || {});
-    headers.set('Content-Type', 'application/json');
-    if (cfg.token) {
-      headers.set('X-Sidecar-Token', cfg.token);
-    }
-    const targetUrl = url.startsWith('http://') || url.startsWith('https://')
-      ? url
-      : cfg.baseUrl + (url.startsWith('/') ? url : '/' + url);
-    return fetch(targetUrl, { ...options, headers });
-  }
-
-  async function resolveProjectId(convId) {
-    if (!convId || convId === 'standalone') return '';
-    try {
-      const res = await secureFetch('/_sidecar/get-conversation-metadata', {
-        method: 'POST',
-        body: JSON.stringify({ conversationId: convId })
-      });
-      if (!res.ok) return '';
-      const data = await res.json();
-      const metaEvent = data && data.response && (data.response.conversationMetadata || data.response.conversation_metadata);
-      const meta = metaEvent && metaEvent.metadata;
-      return (meta && (meta.projectId || meta.project_id)) || '';
-    } catch {
-      return '';
-    }
-  }
-
-  window.sidecar = {
-    conversationId: cfg.conversationId,
-    fetch: secureFetch,
-    getWorkspaceUris: async () => [],
-    onWorkspaceChange: () => () => {},
-    agent: {
-      async sendMessage(message, convId) {
-        const targetConv = convId || window.sidecar.conversationId || cfg.conversationId;
-        const projectId = await resolveProjectId(targetConv);
-        const res = await secureFetch('/_sidecar/send-message', {
-          method: 'POST',
-          body: JSON.stringify({ conversationId: targetConv, message, projectId })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        return res.json();
+  return {
+    mcpServer,
+    loopback,
+    dataDir,
+    prefsStore,
+    stagedStore,
+    draftStore,
+    logger,
+    async close() {
+      await loopback.close();
+      if (mcpServer.isConnected()) {
+        await mcpServer.close();
       }
     },
-    ui: {
-      toggleAuxPane(request) {
-        window.parent.postMessage({ type: 'toggle-aux-pane', payload: request }, '*');
-      },
-      toggleConversation(convId) {
-        window.parent.postMessage({ type: 'toggle-conversation', payload: { conversationId: convId } }, '*');
-      }
-    }
   };
-})();`;
-
-      const inlinedHtml = rawHtml
-        .replace(
-          /class="studio-container studio-mode-preview"/g,
-          'class="studio-container studio-mode-preview studio-mode-inline"'
-        )
-        .replace(
-          /<link\s+rel="stylesheet"\s+href="\/styles\.css"\s*\/?>/i,
-          `<style>\n${rawCss}\n</style>`
-        )
-        .replace(
-          /<script\s+src="\/preload\.js"\s*><\/script>/i,
-          `<script>\n${inlineBridgeJs}\n</script>`
-        )
-        .replace(
-          /<script\s+src="\/app\.js"\s*><\/script>/i,
-          `<script>\n${rawJs}\n</script>`
-        );
-
-      return new Response(inlinedHtml, {
-        contentType: 'text/html; charset=utf-8',
-        headers: { 'Cache-Control': 'no-cache' },
-      });
-    }),
-    'GET'
-  );
-
-  // Wrap app.run() so cross-origin requests from inline <agent-embed> widgets succeed with CORS + OPTIONS preflight
-  const origRun = app.run.bind(app);
-  app.run = async () => {
-    const server = await origRun();
-    const origListeners = server.listeners('request');
-    server.removeAllListeners('request');
-    server.on('request', (req, res) => {
-      const safeUrl = (req.url || '/').replace(/([?&]token=)[^&]+/gi, '$1[REDACTED]');
-      console.log(`[paint-studio HTTP] ${req.method} ${safeUrl}`);
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token');
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      for (const listener of origListeners) {
-        listener.call(server, req, res);
-      }
-    });
-    return server;
-  };
-
-  return app;
 }
 
-const isDirectRun =
-  Boolean(process.argv[1]) && process.argv[1].endsWith(path.join('server', 'index.mjs'));
+function isMainEntrypoint() {
+  if (!process.argv[1] || process.env.NODE_ENV === 'test') return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+}
 
-if (isDirectRun && process.env.NODE_ENV !== 'test') {
-  const app = createSidecarApp();
-  await app.run();
+if (isMainEntrypoint()) {
+  let ctx = null;
+  try {
+    ctx = await createPaintStudioMcpServer();
+    const transport = new StdioServerTransport();
+    await ctx.mcpServer.connect(transport);
+    ctx.logger.info(`Paint Studio MCP server started (loopback ${ctx.loopback.origin})`);
+
+    const shutdown = async () => {
+      try {
+        await ctx?.close();
+      } finally {
+        process.exit(0);
+      }
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  } catch (err) {
+    process.stderr.write(`[paint-studio] Fatal startup error: ${err?.stack || err}\n`);
+    await ctx?.close().catch(() => {});
+    process.exit(1);
+  }
 }

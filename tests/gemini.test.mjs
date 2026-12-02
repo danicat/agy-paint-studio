@@ -103,6 +103,21 @@ describe('Gemini Service: detectImageMimeType & Auth', () => {
           }).getClient(),
         /Authentication failed/
       );
+
+      // getEnvironmentStatus must match getClient() and detect gcloud ADC project when env vars are unset
+      const adcStatus = await new GeminiRefineService({
+        auth: { getProjectId: async () => 'adc-detected-proj' },
+      }).getEnvironmentStatus();
+      assert.equal(adcStatus.configured, true);
+      assert.equal(adcStatus.provider, 'vertex-adc');
+      assert.equal(adcStatus.project, 'adc-detected-proj');
+      assert.equal(adcStatus.setupHint, null);
+
+      const unconfiguredStatus = await new GeminiRefineService({
+        auth: { getProjectId: async () => '' },
+      }).getEnvironmentStatus();
+      assert.equal(unconfiguredStatus.configured, false);
+      assert.equal(unconfiguredStatus.provider, 'unconfigured');
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v !== undefined) process.env[k] = v;

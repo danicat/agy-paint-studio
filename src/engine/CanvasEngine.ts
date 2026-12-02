@@ -21,7 +21,7 @@ import { PencilTool } from './tools/PencilTool.ts';
 import { BrushTool } from './tools/BrushTool.ts';
 import { EraserTool } from './tools/EraserTool.ts';
 import { BucketTool } from './tools/BucketTool.ts';
-import { SelectionTool } from './tools/SelectionTool.ts';
+import { SelectionTool, type SelectionRect } from './tools/SelectionTool.ts';
 import { ShapeTool } from './tools/ShapeTool.ts';
 import { TextTool } from './tools/TextTool.ts';
 import { EyedropperTool } from './tools/EyedropperTool.ts';
@@ -68,6 +68,7 @@ export class CanvasEngine {
   private zoomChangeListeners = new Set<(zoom: number) => void>();
   private colorChangeListeners = new Set<(color: string) => void>();
   private toolChangeListeners = new Set<(toolOrId: any) => void>();
+  private selectionChangeListeners = new Set<(rect: SelectionRect | null) => void>();
 
   constructor(container: HTMLElement, width = 800, height = 600) {
     if (!container) {
@@ -153,6 +154,27 @@ export class CanvasEngine {
 
   public addToolChangeListener(cb: (toolId: string) => void): void {
     this.toolChangeListeners.add(cb);
+  }
+
+  public addSelectionChangeListener(cb: (rect: SelectionRect | null) => void): void {
+    this.selectionChangeListeners.add(cb);
+  }
+
+  public notifySelectionChange(rect: SelectionRect | null): void {
+    for (const cb of this.selectionChangeListeners) {
+      cb(rect);
+    }
+  }
+
+  public getActiveSelection(): SelectionRect | null {
+    const selectTool = this.tools.get('select');
+    if (selectTool instanceof SelectionTool && selectTool.selection) {
+      const { width, height } = selectTool.selection;
+      if (width >= 2 && height >= 2) {
+        return { ...selectTool.selection };
+      }
+    }
+    return null;
   }
 
   private notifyLayerChange(): void {

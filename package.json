@@ -1,22 +1,21 @@
 {
   "name": "agy-paint-studio",
-  "version": "0.2.0",
-  "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement studio for Antigravity.",
+  "version": "0.4.0",
+  "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement MCP App for Antigravity.",
   "type": "module",
   "main": "server/index.mjs",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build && esbuild server/index.mjs --bundle --minify --platform=node --target=node20 --format=esm --external:sidecar_sdk --banner:js=\"import { createRequire as __bundleRequire } from 'node:module'; const require = __bundleRequire(import.meta.url);\" --outfile=dist/server.mjs",
+    "build": "tsc --noEmit && vite build && esbuild server/index.mjs --bundle --minify --platform=node --target=node20 --format=esm --banner:js=\"import { createRequire as __bundleRequire } from 'node:module'; const require = __bundleRequire(import.meta.url);\" --outfile=dist/server.mjs",
     "preview": "vite preview",
-    "start": "node sidecars/studio/run.mjs",
+    "start": "node dist/server.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "keywords": [
     "antigravity",
     "plugin",
-    "sidecar",
-    "ui-extension",
+    "mcp-app",
     "paint-studio",
     "canvas",
     "psd",
@@ -27,11 +26,15 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@google/genai": "^2.27.0",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "ag-psd": "^23.0.0",
-    "google-auth-library": "^11.1.0"
+    "google-auth-library": "^11.1.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "typescript": "^5.8.0",
-    "vite": "^6.2.0"
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.3.4"
   }
 }

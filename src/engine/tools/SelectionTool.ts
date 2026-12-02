@@ -129,6 +129,7 @@ export class SelectionTool extends BaseTool {
       } else {
         this.startMarchingAnts(engine);
       }
+      engine.notifySelectionChange(this.selection);
       engine.renderOverlay();
     } else if (this.isMoving) {
       this.isMoving = false;
@@ -136,6 +137,7 @@ export class SelectionTool extends BaseTool {
         this.floatingPos = { x: this.selection.x, y: this.selection.y };
       }
       this.moveStartPt = null;
+      engine.notifySelectionChange(this.selection);
       engine.renderOverlay();
     }
   }
@@ -250,6 +252,7 @@ export class SelectionTool extends BaseTool {
     this.isSelecting = false;
     this.isMoving = false;
     this.stopMarchingAnts();
+    engine.notifySelectionChange(null);
 
     engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
     engine.render();
@@ -304,6 +307,7 @@ export class SelectionTool extends BaseTool {
     };
 
     this.startMarchingAnts(engine);
+    engine.notifySelectionChange(this.selection);
     engine.renderOverlay();
   }
 
@@ -323,6 +327,7 @@ export class SelectionTool extends BaseTool {
     this.isSelecting = false;
     this.isMoving = false;
     this.stopMarchingAnts();
+    engine.notifySelectionChange(null);
 
     engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
     engine.render();
@@ -341,6 +346,7 @@ export class SelectionTool extends BaseTool {
     this.startPt = null;
     this.moveStartPt = null;
     this.stopMarchingAnts();
+    engine.notifySelectionChange(null);
     engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
   }
 

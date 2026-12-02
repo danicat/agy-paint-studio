@@ -16,6 +16,7 @@
 
 import { BaseTool, type Point } from './BaseTool.ts';
 import type { CanvasEngine } from '../CanvasEngine.ts';
+import { ICONS } from '../../ui/icons.ts';
 
 export class TextTool extends BaseTool {
   public fontSize = 24;
@@ -106,7 +107,8 @@ export class TextTool extends BaseTool {
 
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
-    cancelBtn.textContent = '✕';
+    cancelBtn.setAttribute('aria-label', 'Cancel text');
+    cancelBtn.innerHTML = ICONS.close;
     cancelBtn.style.padding = '2px 6px';
     cancelBtn.style.fontSize = '11px';
     cancelBtn.style.borderRadius = '4px';

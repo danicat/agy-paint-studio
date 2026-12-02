@@ -1,81 +1,69 @@
+<img src="assets/logo.svg" alt="Paint Studio logo" width="56" height="56" />
+
 # Paint Studio (`agy-paint-studio`)
 
-Paint Studio is a multi-layer drawing, `.psd` editing, and Gemini image refinement UI extension plugin for [Google Antigravity](https://antigravity.google) that runs in the side pane, inline in chat, and as a custom viewer for `.psd` and raster image files.
+Paint Studio is an Antigravity side-pane MCP App for multi-layer drawing, PSD editing, and Gemini image edits.
 
-![Paint Studio running in the Antigravity side pane](assets/screenshot-preview.png)
+## Install and quickstart
 
-## Quickstart
+Paint Studio ships with a prebuilt single-file UI (`dist/index.html`) and bundled MCP server (`dist/server.mjs`). You do not need `npm install` or a build step to run the plugin.
 
-Paint Studio ships with prebuilt UI assets (`dist/`) and uses Antigravity's bundled Node.js runtime and `sidecar_sdk`. Installing the plugin requires no `npm install` or build step.
-
-### 1. Install the plugin
-
-Choose the installation method for your Antigravity surface:
-
-#### Antigravity CLI (`agy`)
-
-Install directly from GitHub in your shell:
+### Install with Antigravity CLI
 
 ```bash
 agy plugin install https://github.com/danicat/agy-paint-studio
 ```
 
-Or inside an interactive `agy` TUI session using `/plugin`:
+### Install manually
 
-```text
-/plugin install https://github.com/danicat/agy-paint-studio
+Clone the repository into your global or workspace plugins folder:
+
+```bash
+git clone https://github.com/danicat/agy-paint-studio.git ~/.gemini/config/plugins/agy-paint-studio
 ```
 
-#### Antigravity 2.0 and Antigravity IDE
+For project-only use, place the folder at `.agents/plugins/agy-paint-studio` in your repository root.
 
-Place the plugin directory in one of Antigravity's plugin discovery roots:
+### Launch in a conversation
 
-- **Global (all workspaces)**:
-  - **macOS / Linux**: `~/.gemini/config/plugins/agy-paint-studio`
-  - **Windows**: `%USERPROFILE%\.gemini\config\plugins\agy-paint-studio`
+1. Open **Customizations** in the left sidebar (or run `/plugin` in chat) and make sure **Paint Studio** is enabled.
+2. Click **+** in the side pane and choose **Paint Studio**, or ask your agent to open it with `open_paint_studio`.
+3. Draw on the canvas, then click **Attach** (`⇧⌘↵`) or **Send** (`⌘↵`) in the bottom **Agent Dock** to share the flattened PNG or marquee selection with your coding agent.
 
-  ```bash
-  git clone https://github.com/danicat/agy-paint-studio.git ~/.gemini/config/plugins/agy-paint-studio
-  ```
+Paint Studio ships with zero bundled skills and no `/paint-studio` slash launcher. The `open_paint_studio` tool lives directly on the MCP server.
 
-- **Workspace (project-scoped)**:
-  Place the plugin at `.agents/plugins/agy-paint-studio` in your repository root, or declare its parent directory in `.agents/plugins.json` (workspace) or `~/.gemini/config/plugins.json` (global):
+---
 
-  ```json
-  {
-    "entries": [
-      { "path": "/path/to/plugins" }
-    ]
-  }
-  ```
+## Workspace layout
 
-### 2. Enable the plugin
+Paint Studio uses a four-zone layout built to fit narrow side panes (`380px` to `500px`) without horizontal clipping:
 
-1. If you created a new plugin directory manually on disk, restart Antigravity so it discovers the directory.
-2. In **Antigravity 2.0** or **Antigravity IDE**, open **Customizations** in the left sidebar, select the **Installed** tab, and verify **Paint Studio** (`agy-paint-studio`) is enabled. (Or run `/plugin` in chat / `agy plugin enable agy-paint-studio` in the CLI.)
-3. Once enabled, Antigravity automatically starts and supervises the `agy-paint-studio/studio` sidecar process.
+1. **Top bar**: Pastel app logo, active filename, and icon buttons for Undo, Redo, Canvas (`⌘N`), Open (`⌘O`), Layers, Save (`⌘S`), Fullscreen (when supported by the host), and Settings (`⌘,`).
+2. **Tool strip**: Active tool size, opacity, quick color swatches, and a toggle (`R`) for the collapsible **Local Gemini Refine** strip.
+3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save & Export** with a workspace folder picker.
+4. **Agent Dock**: Bottom bar dedicated to the coding agent. It shows a live `Canvas` PNG thumbnail chip, an optional `Selection` chip when a marquee is active, and a note box. Click **Attach** (`⇧⌘↵`) to queue context for your next message with a **Clear** banner, or **Send** (`⌘↵`) to send a plain-text envelope (`File:`, `Resource:`, `Target:`) right away without clearing attached items.
 
-### 3. Open Paint Studio
+---
 
-Open the studio inside any conversation using any of the three entrypoints:
+## Configuration
 
-- **Side-pane UI extension**: Click the **⋮** (three-dot) menu in the top-right corner of a conversation and select **Extensions → Paint Studio**.
-- **Custom `.psd` and image viewer**: Click any `.psd`, `.png`, `.jpg`, `.jpeg`, or `.webp` file in chat or the file explorer to open it directly in the Paint Studio side pane.
-- **Slash command**: Type `/paint-studio` in chat to render an inline `<agent-embed>` canvas and a clickable `[Paint Studio](sidecar://agy-paint-studio/studio/)` side-pane pill.
+Settings follow a strict three-layer split so credentials stay outside the UI iframe:
 
-Draw on the canvas and click **Send** to save both the flattened `PNG` and the multi-layer `.psd` into the active conversation and post the image into chat.
+| Layer | Stored in | What it controls |
+| :--- | :--- | :--- |
+| **Environment (read-only)** | `mcp_config.json` `env` or shell ADC | Gemini auth provider, GCP project, and refinement model (`Settings` shows live detected status and never edits keys). |
+| **Workspace** | Settings (`⌘,`) and Save drawer | Default export folder (via folder picker), default new canvas size, and automatic unsaved draft recovery (`${PLUGIN_DATA}/draft/`). |
+| **Local UI** | `${PLUGIN_DATA}/preferences.json` | Theme (`Follow Host`, `Light`, `Dark`), brush size, opacity, foreground and background colors, and recent files. |
 
-### 4. Configure Gemini image refinement (optional)
+### Optional Gemini image refinement auth
 
-AI refinement calls `gemini-3.1-flash-lite-image` using either a **Gemini API Key** (from Google AI Studio) or **Google Cloud Application Default Credentials (ADC)**:
+Local refinement calls `gemini-3.1-flash-lite-image` using either a Gemini API key or Google Cloud Application Default Credentials (ADC). Set `MODEL` to override the model name.
 
-**Option A: Gemini API Key (Google AI Studio)**
 ```bash
+# Option A: Gemini API key (Google AI Studio)
 export GEMINI_API_KEY="your-gemini-api-key"
-```
 
-**Option B: Google Cloud Vertex AI (ADC)**
-```bash
+# Option B: Google Cloud Vertex AI (ADC)
 gcloud auth application-default login
 export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
 export GOOGLE_CLOUD_LOCATION="global"
@@ -83,137 +71,80 @@ export GOOGLE_CLOUD_LOCATION="global"
 
 ---
 
-## Usage and workflows
-
-### Four ways to use Paint Studio
-
-A single background `SidecarApp` server powers four views:
-
-| View | Entrypoint | Best for |
-| :--- | :--- | :--- |
-| **Side-pane UI extension** | **⋮ → Extensions → Paint Studio** or `[Paint Studio](sidecar://agy-paint-studio/studio/)` | Persistent workspace next to your conversation. Expands to full mode automatically when widened (`>= 760px`) or maximized. |
-| **Custom `.psd` & image viewer** | Click any `.psd`, `.png`, `.jpg`, `.jpeg`, or `.webp` file (`file_extensions` in `sidecar.json`) | Inspecting and editing multi-layer `.psd` files or annotating screenshots in place. |
-| **Inline chat canvas** | `/paint-studio` (`<agent-embed>`) | Quick 480px sketches and visual prompts directly inside the chat stream. |
-| **Full browser workspace** | Click **Full Mode** in the studio header (`?mode=full`) | Multi-layer `.psd` editing in a dedicated browser window with full menu bar and layer controls. |
-
-![Paint Studio in full workspace mode](assets/screenshot-full.png)
-
-### File, artifact, and chat actions
-
-| Action | Shortcut | Behaviour |
-| :--- | :--- | :--- |
-| **Send** | — | Saves the flattened `PNG` and layered `.psd` into `<appDataDir>/brain/<conversation-id>/` and calls `window.sidecar.agent.sendMessage()`. |
-| **Save Project** | `⌘S` | Saves a multi-layer `.psd` file to `Downloads`, `Desktop`, `Workspace`, `Session`, or a custom path. |
-| **Export Image** | `⇧⌘E` | Exports a flattened `PNG`, `JPEG`, or `WebP` file to disk or triggers a browser download. |
-| **Open File** | `⌘O` | Opens a local `.psd`, `PNG`, `JPEG`, or `WebP` file from disk as a canvas or new layer. |
-| **Open Artifact** | — | Browses images and `.psd` files from the active Antigravity session to open or insert as a layer. |
-
-### AI refinement presets
-
-The bottom refinement bar sends the current composite canvas to `gemini-3.1-flash-lite-image` and inserts the generated output as a new non-destructive layer above your sketch:
-
-| Preset | Behaviour |
-| :--- | :--- |
-| **Beautify** | Interprets rough sketches and stick figures into a polished, high-resolution illustration. |
-| **Notes** | Reads handwritten or typed redlines, arrows, and callout annotations, applies the requested edits, and removes the markup. |
-| **Watercolor** | Transforms the sketch into a wet-on-wet watercolour painting on cold-press textured paper. |
-| **Concept Art** | Renders cinematic digital concept art with dramatic lighting and atmospheric depth. |
-| **Vector** | Produces flat vector artwork with crisp geometric edges and solid colour fills. |
-| **Pixel Art** | Converts the drawing into 16-bit sprite pixel art with a constrained palette. |
-| **3D Clay** | Renders a studio-lit 3D clay miniature with soft subsurface scattering. |
-| **Anime** | Produces cel-shaded anime illustration with expressive linework. |
-
-Type custom instructions in the prompt field and press `Enter` or click **Refine** to combine any preset with a specific prompt.
+## Shortcuts and presets
 
 ### Keyboard shortcuts
 
-| Key | Tool / Action |
+| Key | Action |
 | :--- | :--- |
-| `V` | Select, move, cut, copy, or paste |
-| `B` | Smooth brush |
-| `P` | Pixel pencil |
-| `E` | Eraser (defaults to 20px width; shows live cursor ring) |
-| `U` / `O` | Rectangle / Ellipse |
-| `L` / `A` | Line / Arrow |
-| `T` | Text |
-| `G` | Paint bucket (scanline flood fill) |
-| `I` | Eyedropper |
+| `V` | Marquee select, move, cut, copy, or paste |
+| `B` / `P` / `E` | Brush / Pixel pencil / Eraser |
+| `U` / `O` / `L` / `A` | Rectangle / Ellipse / Line / Arrow |
+| `T` / `G` / `I` | Text / Paint bucket / Eyedropper |
 | `H` / `Space` | Pan canvas (scroll to zoom) |
-| `X` | Swap foreground and background colours |
+| `R` | Toggle Local Gemini Refine strip |
+| `X` | Swap foreground and background colors |
 | `[` / `]` | Decrease / increase active tool size |
 | `⌘Z` / `⇧⌘Z` | Undo / Redo |
+| `⌘N` / `⌘O` | Canvas size & new blank canvas / Open file |
+| `⌘S` / `⇧⌘E` | Save PSD / Export image |
+| `⌘,` | Open Settings |
+| `⌘↵` / `⇧⌘↵` | Send to agent / Attach to next turn (in Agent Dock) |
 | `⌘0` / `⌘9` | Zoom 100% / Fit canvas to viewport |
 | `⌫` | Clear active selection or layer |
+
+### Local Gemini refine presets
+
+Open the refine strip in Zone 2 (`R`), pick a preset or type a custom instruction, and click **Refine** (`Enter`). The refined image arrives as a new layer so your original drawing stays intact.
+
+| Preset | Output style |
+| :--- | :--- |
+| **Beautify** | Turns rough sketches into finished illustrations |
+| **Notes** | Applies handwritten or typed redlines and removes markup |
+| **Watercolor** | Wet-on-wet watercolor on textured paper |
+| **Concept** | Digital concept art with dramatic lighting |
+| **Vector** | Clean geometric flat vector illustration |
+| **Pixel** | 16-bit sprite pixel art |
+| **3D Clay** | Studio-lit miniature clay sculpture |
+| **Anime** | Cel-shaded anime linework and shading |
 
 ---
 
 ## Development and testing
 
-Only contributors modifying TypeScript source (`src/`) or server code (`server/`) need to install dev dependencies and rebuild `dist/`:
+Only contributors changing TypeScript (`src/`) or MCP server code (`server/`) need local dev dependencies:
 
 ```bash
 npm install
-npm run build
 npm run typecheck
+npm run build
 npm test
+agy plugin validate --strict .
 ```
 
-`npm run build` compiles the frontend (`dist/index.html`, `dist/app.js`, `dist/styles.css`) and bundles the sidecar server (`dist/server.mjs`) so the committed `dist/` folder runs with zero external `node_modules`.
-
-### Debugging the sidecar
-
-Antigravity writes sidecar `stdout` and `stderr` to:
-
-```text
-~/.gemini/antigravity/sidecar_data/agy-paint-studio/studio/logs/sidecar.log
-```
-
-- **Frontend changes** (`src/`): Run `npm run build`, then close and reopen the Paint Studio panel. The backend re-reads `dist/index.html`, `dist/app.js`, and `dist/styles.css` from disk on each request with `Cache-Control: no-store`.
-- **Backend changes** (`server/` or `sidecars/studio/`): Run `npm run build`, then disable and re-enable **Paint Studio** in **Customizations → Installed** (or via `/plugin`) to restart the sidecar process.
+`npm run build` bundles the single-file UI (`dist/index.html`) and standalone Node MCP server (`dist/server.mjs`). For fast UI iteration, set `PAINT_STUDIO_APP_HTML=/path/to/dist/index.html`. After rebuilding `dist/server.mjs`, restart `agy-paint-studio_paint-studio` in **MCP Servers** settings or via `RefreshMcpServers`.
 
 ---
 
-## Architecture and internals
+## Project structure
 
 ```text
 agy-paint-studio/
-├── plugin.json                        # Plugin identity, display name, version, and logo
-├── assets/
-│   └── logo.svg                       # Square SVG icon shown in Customizations and file viewer tabs
-├── sidecars/
-│   └── studio/
-│       ├── sidecar.json               # Sidecar process config, AUX_PANE entrypoint, and file_extensions
-│       ├── package.json               # Marks the sidecar directory as an ES module
-│       └── run.mjs                    # Sidecar entrypoint (loads pre-bundled dist/server.mjs)
-├── skills/
-│   └── paint-studio/
-│       └── SKILL.md                   # /paint-studio skill for inline + side-pane launch
-├── dist/                              # Prebuilt frontend assets and self-contained server bundle
+├── plugin.json             # Plugin manifest, version, and logo path
+├── mcp_config.json         # Stdio MCP server config (${PLUGIN_ROOT}, ${PLUGIN_DATA})
+├── assets/logo.svg         # Pastel palette plugin icon
+├── dist/
+│   ├── index.html          # Single-file MCP App UI bundle (ui://paint-studio/app.html)
+│   └── server.mjs          # Bundled MCP server + loopback binary HTTP server
 ├── server/
-│   ├── index.mjs                      # SidecarApp routes, session/filesystem I/O, and /api/template
-│   └── services/
-│       └── gemini.mjs                 # Vertex AI image refinement service
-├── src/                               # TypeScript canvas engine, PSD parser, and UI components
-└── tests/                             # Node test runner suites (flood fill, eraser, PSD, Gemini, endpoints)
+│   ├── index.mjs           # MCP tools, ui:// & paint-studio://staged/{id} resources
+│   ├── lib/                # Logger, tokenized loopback transfer, preferences & storage
+│   └── services/gemini.mjs # Gemini / Vertex AI refine service and live auth detection
+├── src/                    # Canvas engine, PSD parser, ext-apps bridge, 4-zone UI
+└── tests/                  # Node test suites (tools, PSD, Gemini, Agent Dock, MCP server)
 ```
 
-### Sidecar API routes
-
-| Route | Method | Auth | Purpose |
-| :--- | :--- | :--- | :--- |
-| `/`, `/app.js`, `/styles.css` | `GET` | Open | Serves the classic IIFE frontend bundle to the `plugin://` iframe. |
-| `/preload.js` | `GET` | Open | Injected by `SidecarApp`; exposes `window.sidecar` and syncs host theme tokens. |
-| `/api/health` | `GET` | Open | Returns `{ status: "ok", port }` for health checks. |
-| `/api/template` | `GET` | Open | Generates a self-contained HTML artifact for `<agent-embed>` inline chat mode. |
-| `/api/fs/open` | `GET` | Open | Streams `.psd` or image files from allowed user/workspace roots when opened via `?file=`. |
-| `/api/fs/info` | `GET` | Open | Resolves default save directories (`Downloads`, `Desktop`, `Workspace`, `Session`). |
-| `/api/fs/save` | `POST` | `X-Sidecar-Token` | Saves `.psd`, `PNG`, `JPEG`, or `WebP` files to allowed local directories. |
-| `/api/artifact` | `GET` / `POST` | `X-Sidecar-Token` (`POST`) | Reads or writes session artifacts inside `<appDataDir>/brain/<session-id>/`. |
-| `/api/ai/refine` | `POST` | `X-Sidecar-Token` | Refines the composite canvas with `gemini-3.1-flash-lite-image`. |
-
----
-
-## License and compliance
+## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
 

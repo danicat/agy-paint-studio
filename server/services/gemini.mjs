@@ -131,11 +131,8 @@ export class GeminiRefineService {
     this.timeoutMs = options.timeoutMs ?? 90000;
   }
 
-  async getClient() {
-    if (this.client) {
-      return this.client;
-    }
-
+  async resolveAuthConfig() {
+    const model = String(this.model || process.env.MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
     const rawKey =
       this.authMode === 'vertex-adc'
         ? ''
@@ -145,16 +142,44 @@ export class GeminiRefineService {
           '';
     const apiKey = typeof rawKey === 'string' ? rawKey.trim() : '';
 
-    if (this.authMode === 'api-key' && !apiKey) {
-      throw new Error(
-        'Authentication failed: Gemini API key is required when authMode is "api-key" (set GEMINI_API_KEY or GOOGLE_API_KEY).'
-      );
+    if (this.authMode === 'api-key') {
+      if (!apiKey) {
+        return {
+          configured: false,
+          provider: 'unconfigured',
+          providerLabel: 'Not configured',
+          model,
+          apiKey: '',
+          project: null,
+          location: null,
+          authError: new Error(
+            'Authentication failed: Gemini API key is required when authMode is "api-key" (set GEMINI_API_KEY or GOOGLE_API_KEY).'
+          ),
+        };
+      }
+      return {
+        configured: true,
+        provider: 'gemini-api-key',
+        providerLabel: 'Gemini API Key',
+        model,
+        apiKey,
+        project: null,
+        location: null,
+        authError: null,
+      };
     }
 
     if (apiKey) {
-      this.apiKey = apiKey;
-      this.client = new GoogleGenAI({ apiKey });
-      return this.client;
+      return {
+        configured: true,
+        provider: 'gemini-api-key',
+        providerLabel: 'Gemini API Key',
+        model,
+        apiKey,
+        project: null,
+        location: null,
+        authError: null,
+      };
     }
 
     let authError = null;
@@ -169,14 +194,77 @@ export class GeminiRefineService {
       try {
         const auth = this.auth || new GoogleAuth();
         project = String((await auth.getProjectId()) || '').trim();
+        if (project) {
+          this.project = project;
+        }
       } catch (err) {
         authError = err;
       }
     }
 
-    if (!project) {
-      const detail = authError?.message
-        ? ` Underlying error: ${authError.message}`
+    const location =
+      String(this.location || process.env.GOOGLE_CLOUD_LOCATION || 'global').trim() || 'global';
+
+    if (project) {
+      return {
+        configured: true,
+        provider: 'vertex-adc',
+        providerLabel: 'Vertex AI (ADC)',
+        model,
+        apiKey: '',
+        project,
+        location,
+        authError: null,
+      };
+    }
+
+    return {
+      configured: false,
+      provider: 'unconfigured',
+      providerLabel: 'Not configured',
+      model,
+      apiKey: '',
+      project: null,
+      location,
+      authError,
+    };
+  }
+
+  async getEnvironmentStatus() {
+    const resolved = await this.resolveAuthConfig();
+    return {
+      configured: resolved.configured,
+      provider: resolved.provider,
+      providerLabel: resolved.providerLabel,
+      model: resolved.model,
+      project: resolved.project,
+      location: resolved.location,
+      setupHint: resolved.configured
+        ? null
+        : 'Set GEMINI_API_KEY or run `gcloud auth application-default login` with a Google Cloud project.',
+    };
+  }
+
+  async getClient() {
+    if (this.client) {
+      return this.client;
+    }
+
+    const resolved = await this.resolveAuthConfig();
+
+    if (this.authMode === 'api-key' && !resolved.apiKey) {
+      throw resolved.authError;
+    }
+
+    if (resolved.provider === 'gemini-api-key' && resolved.apiKey) {
+      this.apiKey = resolved.apiKey;
+      this.client = new GoogleGenAI({ apiKey: resolved.apiKey });
+      return this.client;
+    }
+
+    if (!resolved.project) {
+      const detail = resolved.authError?.message
+        ? ` Underlying error: ${resolved.authError.message}`
         : ' No project ID was returned by Application Default Credentials.';
       throw new Error(
         'Authentication failed: Set GEMINI_API_KEY (Google AI Studio) or configure Vertex AI Application Default Credentials (ADC) with a Google Cloud Project ' +
@@ -185,10 +273,13 @@ export class GeminiRefineService {
       );
     }
 
-    this.project = project;
-    const location = String(this.location || 'global').trim() || 'global';
-    this.location = location;
-    this.client = new GoogleGenAI({ vertexai: true, project, location });
+    this.project = resolved.project;
+    this.location = resolved.location || 'global';
+    this.client = new GoogleGenAI({
+      vertexai: true,
+      project: this.project,
+      location: this.location,
+    });
     return this.client;
   }
 
@@ -198,6 +289,7 @@ export class GeminiRefineService {
     stylePreset = '',
     model,
     timeoutMs,
+    signal,
   } = {}) {
     const cleanBase64 = extractBase64Payload(image);
 
@@ -243,10 +335,15 @@ export class GeminiRefineService {
         ? `${presetPrompt}\n\nAdditional user instructions: ${normalizedPrompt}`
         : presetPrompt || normalizedPrompt;
 
+    if (signal?.aborted) {
+      throw new Error('AI refine request was cancelled.');
+    }
+
     const effectiveTimeoutMs = timeoutMs ?? this.timeoutMs;
     const ai = await this.getClient();
     const abortController = new AbortController();
     let timeoutId = null;
+    let onExternalAbort = null;
 
     const timeoutPromise = new Promise((_, reject) => {
       timeoutId = setTimeout(() => {
@@ -254,6 +351,20 @@ export class GeminiRefineService {
         reject(new Error(`AI refine request timed out after ${effectiveTimeoutMs}ms.`));
       }, effectiveTimeoutMs);
     });
+
+    const cancelPromise = signal
+      ? new Promise((_, reject) => {
+          onExternalAbort = () => {
+            abortController.abort();
+            reject(new Error('AI refine request was cancelled.'));
+          };
+          if (signal.aborted) {
+            onExternalAbort();
+          } else {
+            signal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        })
+      : null;
 
     let response;
     try {
@@ -275,10 +386,15 @@ export class GeminiRefineService {
           abortSignal: abortController.signal,
         },
       });
-      response = await Promise.race([generatePromise, timeoutPromise]);
+      const racers = [generatePromise, timeoutPromise];
+      if (cancelPromise) racers.push(cancelPromise);
+      response = await Promise.race(racers);
     } finally {
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
+      }
+      if (signal && onExternalAbort) {
+        signal.removeEventListener('abort', onExternalAbort);
       }
     }
 

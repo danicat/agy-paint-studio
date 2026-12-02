@@ -21,7 +21,31 @@ import { ShapeTool } from '../engine/tools/ShapeTool.ts';
 import { TextTool } from '../engine/tools/TextTool.ts';
 import { BucketTool } from '../engine/tools/BucketTool.ts';
 import { EraserTool } from '../engine/tools/EraserTool.ts';
+import { ICONS } from './icons.ts';
+import { installToolbarFocusgroupFallback, upgradeToolbarTooltips } from './a11y.ts';
 import { shouldIgnoreCanvasShortcut } from './Modal.ts';
+
+interface ToolButtonDef {
+  id: string;
+  label: string;
+  kbd: string;
+  icon: string;
+}
+
+const TOOL_BUTTONS: ToolButtonDef[] = [
+  { id: 'select', label: 'Marquee Select', kbd: 'V', icon: ICONS.marquee },
+  { id: 'brush', label: 'Brush', kbd: 'B', icon: ICONS.brush },
+  { id: 'pencil', label: 'Pencil', kbd: 'P', icon: ICONS.pencil },
+  { id: 'eraser', label: 'Eraser', kbd: 'E', icon: ICONS.eraser },
+  { id: 'rect', label: 'Rectangle', kbd: 'U', icon: ICONS.rect },
+  { id: 'circle', label: 'Ellipse', kbd: 'O', icon: ICONS.circle },
+  { id: 'line', label: 'Line', kbd: 'L', icon: ICONS.line },
+  { id: 'arrow', label: 'Arrow', kbd: 'A', icon: ICONS.arrow },
+  { id: 'text', label: 'Text', kbd: 'T', icon: ICONS.textTool },
+  { id: 'bucket', label: 'Paint Bucket', kbd: 'G', icon: ICONS.bucket },
+  { id: 'eyedropper', label: 'Eyedropper', kbd: 'I', icon: ICONS.eyedropper },
+  { id: 'drag', label: 'Pan View', kbd: 'H', icon: ICONS.hand },
+];
 
 export class Toolbar {
   private engine: CanvasEngine;
@@ -30,143 +54,79 @@ export class Toolbar {
   private secondaryColorInput: HTMLInputElement | null = null;
   private primarySwatch: HTMLElement | null = null;
   private secondarySwatch: HTMLElement | null = null;
+  private onToolSizeAdjusted: (() => void) | null = null;
+  private onToggleAiRefine: (() => void) | null = null;
 
-  constructor(engine: CanvasEngine, container: HTMLElement) {
+  constructor(
+    engine: CanvasEngine,
+    container: HTMLElement,
+    options: {
+      onToolSizeAdjusted?: () => void;
+      onToggleAiRefine?: () => void;
+    } = {}
+  ) {
     this.engine = engine;
     this.container = container;
+    this.onToolSizeAdjusted = options.onToolSizeAdjusted ?? null;
+    this.onToggleAiRefine = options.onToggleAiRefine ?? null;
 
     this.render();
     this.bindEvents();
 
     // Default active tool: Brush
     this.activateTool('brush');
+    installToolbarFocusgroupFallback(this.container);
+    upgradeToolbarTooltips(this.container);
   }
 
   private render(): void {
+    const toolButtonsHtml = TOOL_BUTTONS.map(
+      (t) => `
+        <button
+          type="button"
+          id="tool-${t.id}"
+          data-tool="${t.id}"
+          class="tool-btn"
+          aria-pressed="${t.id === 'brush'}"
+          aria-label="${t.label} (${t.kbd})"
+          title="${t.label} (${t.kbd})"
+          data-tip="${t.label}"
+          data-kbd="${t.kbd}"
+          data-axis="inline-end"
+        >${t.icon}</button>
+      `
+    ).join('');
+
     this.container.innerHTML = `
-      <div class="toolbar-section tools-group" role="toolbar" aria-label="Drawing Tools">
-        <!-- 1. Select / Cut / Move (V) -->
-        <button id="tool-select" data-tool="select" class="tool-btn" title="Select / Cut / Move (V)" aria-label="Select / Cut / Move (V)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 3a2 2 0 0 0-2 2"></path>
-            <path d="M19 3a2 2 0 0 1 2 2"></path>
-            <path d="M21 19a2 2 0 0 1-2 2"></path>
-            <path d="M5 21a2 2 0 0 1-2-2"></path>
-            <path d="M9 3h1"></path>
-            <path d="M9 21h1"></path>
-            <path d="M14 3h1"></path>
-            <path d="M14 21h1"></path>
-            <path d="M3 9v1"></path>
-            <path d="M21 9v1"></path>
-            <path d="M3 14v1"></path>
-            <path d="M21 14v1"></path>
-          </svg>
-        </button>
-
-        <!-- 2. Brush (B) -->
-        <button id="tool-brush" data-tool="brush" class="tool-btn active" title="Brush (B)" aria-label="Brush (B)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m9.06 11.9 8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08"></path>
-            <path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z"></path>
-          </svg>
-        </button>
-
-        <!-- 3. Pencil (P) -->
-        <button id="tool-pencil" data-tool="pencil" class="tool-btn" title="Pencil (P)" aria-label="Pencil (P)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path>
-            <path d="m15 5 4 4"></path>
-          </svg>
-        </button>
-
-        <!-- 4. Eraser (E) -->
-        <button id="tool-eraser" data-tool="eraser" class="tool-btn" title="Eraser (E)" aria-label="Eraser (E)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 1-2.5 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path>
-            <path d="M22 21H7"></path>
-            <path d="m5 11 9 9"></path>
-          </svg>
-        </button>
-
-        <!-- 5. Rectangle (U) -->
-        <button id="tool-rect" data-tool="rect" class="tool-btn" title="Rectangle (U)" aria-label="Rectangle (U)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect width="18" height="18" x="3" y="3" rx="2"></rect>
-          </svg>
-        </button>
-
-        <!-- 6. Ellipse / Circle (O) -->
-        <button id="tool-circle" data-tool="circle" class="tool-btn" title="Ellipse / Circle (O)" aria-label="Ellipse / Circle (O)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"></circle>
-          </svg>
-        </button>
-
-        <!-- 7. Line (L) -->
-        <button id="tool-line" data-tool="line" class="tool-btn" title="Line (L)" aria-label="Line (L)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 19 19 5"></path>
-          </svg>
-        </button>
-
-        <!-- 8. Arrow (A) -->
-        <button id="tool-arrow" data-tool="arrow" class="tool-btn" title="Arrow (A)" aria-label="Arrow (A)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 12h14"></path>
-            <path d="m12 5 7 7-7 7"></path>
-          </svg>
-        </button>
-
-        <!-- 9. Text (T) -->
-        <button id="tool-text" data-tool="text" class="tool-btn" title="Text (T)" aria-label="Text (T)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="4 7 4 4 20 4 20 7"></polyline>
-            <line x1="9" x2="15" y1="20" y2="20"></line>
-            <line x1="12" x2="12" y1="4" y2="20"></line>
-          </svg>
-        </button>
-
-        <!-- 10. Paint Bucket (G) -->
-        <button id="tool-bucket" data-tool="bucket" class="tool-btn" title="Paint Bucket (G)" aria-label="Paint Bucket (G)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z"></path>
-            <path d="m5 2 5 5"></path>
-            <path d="M2 13h15"></path>
-            <path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z"></path>
-          </svg>
-        </button>
-
-        <!-- 11. Eyedropper / Color Picker (I) -->
-        <button id="tool-eyedropper" data-tool="eyedropper" class="tool-btn" title="Eyedropper / Color Picker (I)" aria-label="Eyedropper / Color Picker (I)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m2 22 1-1h3l9-9"></path>
-            <path d="M12.5 7.5 16 11l4.5-4.5a2.12 2.12 0 1 0-3-3L13 8"></path>
-            <path d="m15 5 4 4"></path>
-          </svg>
-        </button>
-
-        <!-- 12. Drag / Pan (H) -->
-        <button id="tool-drag" data-tool="drag" class="tool-btn" title="Drag / Pan View (H)" aria-label="Drag / Pan View (H)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v0"></path>
-            <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"></path>
-            <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"></path>
-            <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
-          </svg>
-        </button>
+      <div
+        class="tools-group"
+        role="toolbar"
+        aria-orientation="vertical"
+        focusgroup="toolbar wrap block"
+        aria-label="Drawing tools"
+      >
+        ${toolButtonsHtml}
       </div>
 
-      <!-- Foreground / Background Color Selector & Swapper Dock -->
-      <div class="toolbar-color-dock" role="group" aria-label="Foreground and Background Colors">
+      <div class="toolbar-color-dock" role="group" aria-label="Foreground and background colors">
         <div class="toolbar-color-wells">
-          <div id="prop-primary-swatch" class="prop-swatch toolbar-swatch-primary" title="Primary Foreground Color">
-            <input type="color" id="prop-primary-color" value="${this.engine.primaryColor}" aria-label="Primary Foreground Color" />
+          <div id="prop-primary-swatch" class="prop-swatch toolbar-swatch-primary" title="Foreground color">
+            <input type="color" id="prop-primary-color" value="${this.engine.primaryColor}" aria-label="Foreground color" />
           </div>
-          <div id="prop-secondary-swatch" class="prop-swatch toolbar-swatch-secondary" title="Secondary Background Color">
-            <input type="color" id="prop-secondary-color" value="${this.engine.secondaryColor}" aria-label="Secondary Background Color" />
+          <div id="prop-secondary-swatch" class="prop-swatch toolbar-swatch-secondary" title="Background color">
+            <input type="color" id="prop-secondary-color" value="${this.engine.secondaryColor}" aria-label="Background color" />
           </div>
-          <button id="prop-btn-swap-colors" class="btn-swap-colors" title="Swap Colors (X)" aria-label="Swap Foreground and Background Colors">⇄</button>
         </div>
+        <button
+          type="button"
+          id="prop-btn-swap-colors"
+          class="btn-swap-colors"
+          title="Swap colors (X)"
+          aria-label="Swap foreground and background colors (X)"
+          data-tip="Swap colors"
+          data-kbd="X"
+          data-axis="inline-end"
+        >${ICONS.swap}</button>
       </div>
     `;
 
@@ -200,9 +160,8 @@ export class Toolbar {
       activeBtnKey = (tool as ShapeTool).shapeType;
     }
 
-    this.container.querySelectorAll('.tool-btn').forEach((btn) => {
+    this.container.querySelectorAll<HTMLButtonElement>('.tool-btn').forEach((btn) => {
       const isMatch = btn.getAttribute('data-tool') === activeBtnKey;
-      btn.classList.toggle('active', isMatch);
       btn.setAttribute('aria-pressed', String(isMatch));
     });
   }
@@ -227,10 +186,10 @@ export class Toolbar {
       this.engine.brushSize = Math.max(1, Math.min(100, this.engine.brushSize + delta));
     }
     this.engine.setTool(this.engine.activeTool);
+    this.onToolSizeAdjusted?.();
   }
 
   private bindEvents(): void {
-    // Tool button click listeners
     this.container.querySelectorAll('.tool-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const toolId = btn.getAttribute('data-tool');
@@ -240,7 +199,6 @@ export class Toolbar {
       });
     });
 
-    // Color pickers & swap button
     this.primaryColorInput?.addEventListener('input', () => {
       this.engine.primaryColor = this.primaryColorInput!.value;
       this.updateColorSwatches();
@@ -261,12 +219,10 @@ export class Toolbar {
       this.updateColorSwatches();
     });
 
-    // Subscribe to programmatic tool changes on engine
     this.engine.addToolChangeListener((toolOrId) => {
       this.syncActiveButton(toolOrId);
     });
 
-    // Keyboard Shortcuts
     window.addEventListener('keydown', (e: KeyboardEvent) => {
       if (shouldIgnoreCanvasShortcut(e)) return;
 
@@ -345,6 +301,9 @@ export class Toolbar {
           break;
         case 'h':
           this.activateTool('drag');
+          break;
+        case 'r':
+          this.onToggleAiRefine?.();
           break;
         case 'x':
           this.swapColors();

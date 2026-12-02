@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { ICONS } from './icons.ts';
+
 export interface MountedModal {
   dialog: HTMLDialogElement;
   body: HTMLElement;
@@ -112,7 +114,7 @@ export function mountModal(options: MountModalOptions): MountedModal {
   closeBtn.className = 'modal-close-btn';
   closeBtn.title = 'Close (Esc)';
   closeBtn.setAttribute('aria-label', 'Close dialog');
-  closeBtn.textContent = '✕';
+  closeBtn.innerHTML = ICONS.close;
 
   header.appendChild(titleWrap);
   header.appendChild(closeBtn);
