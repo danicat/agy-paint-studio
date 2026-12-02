@@ -149,3 +149,13 @@ agy-paint-studio/
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
 
 This is not an officially supported Google product.
+
+---
+
+<p align="center">
+  <a href="https://github.com/danicat/speedgrapher">← Speedgrapher</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://danicat.dev">=^.^= Cat-Verse Plugins</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://github.com/danicat/agy-game-studio">Game Studio →</a>
+</p>
