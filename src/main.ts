@@ -24,6 +24,7 @@ import { NotificationManager } from './ui/Notification.ts';
 import { PropertyBar } from './ui/PropertyBar.ts';
 import { SettingsDialog } from './ui/SettingsDialog.ts';
 import { Toolbar } from './ui/Toolbar.ts';
+import { installClipboardAndDropHandlers } from './utils/clipboard.ts';
 import { loadBlobOrFileIntoEngine } from './utils/imageIO.ts';
 import { parsePsd, serializePsd } from './utils/psd.ts';
 import {
@@ -85,6 +86,7 @@ async function initStudio(): Promise<void> {
     applyStudioModeClasses(mode);
 
     const viewportContainer = document.getElementById('canvas-viewport-container');
+    const workspaceBody = document.getElementById('workspace-body');
     const headerBar = document.getElementById('header-bar');
     const propertyBarContainer = document.getElementById('property-bar');
     const aiRefineBarContainer = document.getElementById('ai-refine-bar');
@@ -177,9 +179,19 @@ async function initStudio(): Promise<void> {
         })
       : null;
 
+    const clipboardHandlers = installClipboardAndDropHandlers({
+      engine,
+      dropTarget: workspaceBody ?? viewportContainer,
+      getDocumentName: () => header.getCurrentDocumentName(),
+      setDocumentName: (name) => header.setCurrentDocumentName(name),
+      onDocumentReplaced: clearPendingDraft,
+      onCanvasChanged: () => agentDock?.refreshChips(),
+    });
+
     propertyBar = propertyBarContainer
       ? new PropertyBar(engine, propertyBarContainer, {
           onToggleAiRefine: () => aiRefine?.toggle() ?? false,
+          onPasteTrigger: () => clipboardHandlers.triggerPasteAction(),
         })
       : null;
 

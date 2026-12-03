@@ -74,7 +74,7 @@ function resolvePluginVersion() {
   } catch {
     // Use default version when bundled outside package root
   }
-  return '0.4.0';
+  return '0.5.0';
 }
 
 function resolveAppHtmlPath(explicitPath, argv = process.argv.slice(2), env = process.env) {
@@ -201,6 +201,9 @@ export async function createPaintStudioMcpServer(options = {}) {
   const uiResourceMeta = {
     ui: {
       prefersBorder: false,
+      permissions: {
+        clipboardWrite: {},
+      },
       csp: {
         connectDomains: [loopback.origin],
       },

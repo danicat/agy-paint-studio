@@ -24,61 +24,51 @@ export interface RgbaColor {
   a: number;
 }
 
-export function runScanlineFloodFill(
-  data: Uint8ClampedArray,
+/**
+ * Compute the 8-bit visited mask (1 = filled, 0 = untouched) of all pixels
+ * connected to `(startX, startY)` matching its color within `tolerance`.
+ */
+export function computeFloodFillMask(
+  sampleData: Uint8ClampedArray,
   width: number,
   height: number,
   startX: number,
   startY: number,
-  fillColor: RgbaColor,
   tolerance = 32
-): boolean {
-  if (width <= 0 || height <= 0) return false;
+): { visited: Uint8Array; filledPixels: number } | null {
+  if (width <= 0 || height <= 0) return null;
 
   const px = Math.floor(startX);
   const py = Math.floor(startY);
-
-  if (px < 0 || px >= width || py < 0 || py >= height) return false;
-
-  const { r, g, b, a } = fillColor;
-  const rawTol = tolerance;
+  if (px < 0 || px >= width || py < 0 || py >= height) return null;
 
   const startPos = py * width + px;
   const startIdx = startPos * 4;
-  const startR = data[startIdx];
-  const startG = data[startIdx + 1];
-  const startB = data[startIdx + 2];
-  const startA = data[startIdx + 3];
+  const startR = sampleData[startIdx];
+  const startG = sampleData[startIdx + 1];
+  const startB = sampleData[startIdx + 2];
+  const startA = sampleData[startIdx + 3];
 
-  if (startA === 0 && a === 0) {
-    return false;
-  }
-
-  if (startR === r && startG === g && startB === b && startA === a) {
-    return false;
-  }
-
-  const tol = Math.max(0, Math.min(255, Number.isFinite(rawTol) ? rawTol : 0));
+  const tol = Math.max(0, Math.min(255, Number.isFinite(tolerance) ? tolerance : 0));
 
   const matchesTarget = (idx: number): boolean => {
-    const a = data[idx + 3];
+    const pa = sampleData[idx + 3];
     if (startA === 0) {
-      if (a === 0) return true;
-      if (tol === 0) return false;
+      return pa === 0 || (tol > 0 && pa <= tol);
     }
     if (tol === 0) {
       return (
-        data[idx] === startR &&
-        data[idx + 1] === startG &&
-        data[idx + 2] === startB &&
-        a === startA
+        sampleData[idx] === startR &&
+        sampleData[idx + 1] === startG &&
+        sampleData[idx + 2] === startB &&
+        pa === startA
       );
     }
     return (
-      Math.abs(data[idx] - startR) <= tol &&
-      Math.abs(data[idx + 1] - startG) <= tol &&
-      Math.abs(data[idx + 2] - startB) <= tol &&
-      Math.abs(a - startA) <= tol
+      Math.abs(sampleData[idx] - startR) <= tol &&
+      Math.abs(sampleData[idx + 1] - startG) <= tol &&
+      Math.abs(sampleData[idx + 2] - startB) <= tol &&
+      Math.abs(pa - startA) <= tol
     );
   };
 
@@ -97,8 +87,6 @@ export function runScanlineFloodFill(
 
     let leftX = cx;
     let pos = curStartPos;
-
-    // Scan leftward
     while (leftX > 0) {
       const nextPos = pos - 1;
       if (visited[nextPos] || !matchesTarget(nextPos * 4)) break;
@@ -108,8 +96,6 @@ export function runScanlineFloodFill(
 
     let rightX = cx;
     pos = curStartPos;
-
-    // Scan rightward
     while (rightX < width - 1) {
       const nextPos = pos + 1;
       if (visited[nextPos] || !matchesTarget(nextPos * 4)) break;
@@ -117,7 +103,6 @@ export function runScanlineFloodFill(
       pos = nextPos;
     }
 
-    // Fill horizontal segment [leftX, rightX]
     let checkAbove = true;
     let checkBelow = true;
 
@@ -126,12 +111,6 @@ export function runScanlineFloodFill(
       if (visited[curPos]) continue;
       visited[curPos] = 1;
       filledPixels++;
-
-      const curIdx = curPos * 4;
-      data[curIdx] = r;
-      data[curIdx + 1] = g;
-      data[curIdx + 2] = b;
-      data[curIdx + 3] = a;
 
       if (cy > 0) {
         const upPos = (cy - 1) * width + i;
@@ -161,7 +140,111 @@ export function runScanlineFloodFill(
     if (filledPixels >= maxPixels) break;
   }
 
-  return filledPixels > 0;
+  return { visited, filledPixels };
+}
+
+export function applyFloodFillMaskToBuffer(
+  targetData: Uint8ClampedArray,
+  visited: Uint8Array,
+  fillColor: RgbaColor
+): boolean {
+  const { r, g, b, a } = fillColor;
+  if (a <= 0) return false;
+
+  let modified = false;
+  const total = visited.length;
+
+  if (a >= 255) {
+    for (let pos = 0; pos < total; pos++) {
+      if (!visited[pos]) continue;
+      const idx = pos * 4;
+      if (
+        targetData[idx] !== r ||
+        targetData[idx + 1] !== g ||
+        targetData[idx + 2] !== b ||
+        targetData[idx + 3] !== 255
+      ) {
+        targetData[idx] = r;
+        targetData[idx + 1] = g;
+        targetData[idx + 2] = b;
+        targetData[idx + 3] = 255;
+        modified = true;
+      }
+    }
+    return modified;
+  }
+
+  // Porter-Duff source-over blend when filling with < 100% tool opacity
+  const srcA = a / 255;
+  const invSrcA = 1 - srcA;
+  for (let pos = 0; pos < total; pos++) {
+    if (!visited[pos]) continue;
+    const idx = pos * 4;
+    const dstA = targetData[idx + 3] / 255;
+    const outA = srcA + dstA * invSrcA;
+    if (outA <= 0) continue;
+
+    const outR = Math.round((r * srcA + targetData[idx] * dstA * invSrcA) / outA);
+    const outG = Math.round((g * srcA + targetData[idx + 1] * dstA * invSrcA) / outA);
+    const outB = Math.round((b * srcA + targetData[idx + 2] * dstA * invSrcA) / outA);
+    const outAlpha = Math.round(outA * 255);
+
+    if (
+      targetData[idx] !== outR ||
+      targetData[idx + 1] !== outG ||
+      targetData[idx + 2] !== outB ||
+      targetData[idx + 3] !== outAlpha
+    ) {
+      targetData[idx] = outR;
+      targetData[idx + 1] = outG;
+      targetData[idx + 2] = outB;
+      targetData[idx + 3] = outAlpha;
+      modified = true;
+    }
+  }
+  return modified;
+}
+
+export function runScanlineFloodFill(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  startX: number,
+  startY: number,
+  fillColor: RgbaColor,
+  tolerance = 32
+): boolean {
+  if (width <= 0 || height <= 0) return false;
+  const px = Math.floor(startX);
+  const py = Math.floor(startY);
+  if (px < 0 || px >= width || py < 0 || py >= height) return false;
+
+  const { r, g, b, a } = fillColor;
+  const startIdx = (py * width + px) * 4;
+  if (data[startIdx + 3] === 0 && a === 0) {
+    return false;
+  }
+  if (
+    data[startIdx] === r &&
+    data[startIdx + 1] === g &&
+    data[startIdx + 2] === b &&
+    data[startIdx + 3] === a
+  ) {
+    return false;
+  }
+
+  const mask = computeFloodFillMask(data, width, height, px, py, tolerance);
+  if (!mask || mask.filledPixels === 0) return false;
+
+  for (let pos = 0; pos < mask.visited.length; pos++) {
+    if (!mask.visited[pos]) continue;
+    const idx = pos * 4;
+    data[idx] = r;
+    data[idx + 1] = g;
+    data[idx + 2] = b;
+    data[idx + 3] = a;
+  }
+  return true;
 }
 
 export class BucketTool extends BaseTool {
@@ -196,20 +279,52 @@ export class BucketTool extends BaseTool {
       engine.overlayCanvas.style.cursor = 'wait';
 
       const fillColor = BucketTool.parseColor(engine.primaryColor, engine.brushOpacity);
-      const imgData = layer.getImageData();
+      if (fillColor.a <= 0) return;
 
-      const changed = runScanlineFloodFill(
-        imgData.data,
-        imgData.width,
-        imgData.height,
+      const targetImgData = layer.getImageData();
+
+      // Sample visible composite across layers when multiple layers are visible (e.g. after AI Refine)
+      // so visible boundaries on other layers are always respected, while painting onto the active layer.
+      const visibleCount = Array.isArray(engine.layers)
+        ? engine.layers.filter((l) => l.visible).length
+        : 1;
+      let sampleData = targetImgData.data;
+      if (visibleCount > 1 && typeof engine.getCompositeCanvas === 'function') {
+        const comp = engine.getCompositeCanvas();
+        const compCtx = comp.getContext('2d');
+        if (compCtx) {
+          sampleData = compCtx.getImageData(0, 0, engine.width, engine.height).data;
+        }
+      }
+
+      const startIdx = (y * targetImgData.width + x) * 4;
+      if (
+        fillColor.a === 255 &&
+        sampleData[startIdx] === fillColor.r &&
+        sampleData[startIdx + 1] === fillColor.g &&
+        sampleData[startIdx + 2] === fillColor.b &&
+        sampleData[startIdx + 3] === 255 &&
+        targetImgData.data[startIdx] === fillColor.r &&
+        targetImgData.data[startIdx + 1] === fillColor.g &&
+        targetImgData.data[startIdx + 2] === fillColor.b &&
+        targetImgData.data[startIdx + 3] === 255
+      ) {
+        return;
+      }
+
+      const mask = computeFloodFillMask(
+        sampleData,
+        targetImgData.width,
+        targetImgData.height,
         x,
         y,
-        fillColor,
         this.tolerance
       );
+      if (!mask || mask.filledPixels === 0) return;
 
+      const changed = applyFloodFillMaskToBuffer(targetImgData.data, mask.visited, fillColor);
       if (changed) {
-        layer.putImageData(imgData);
+        layer.putImageData(targetImgData);
         engine.render();
         engine.commitHistory();
       }

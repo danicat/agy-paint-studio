@@ -37,6 +37,36 @@ export class SelectionTool extends BaseTool {
   private dashOffset = 0;
   private activeEngine: CanvasEngine | null = null;
   public static clipboardData: ImageData | null = null;
+  public static internalClipboardActive = false;
+
+  private static writeImageDataToSystemClipboard(imgData: ImageData): void {
+    try {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.clipboard?.write ||
+        typeof ClipboardItem === 'undefined' ||
+        typeof document === 'undefined'
+      ) {
+        return;
+      }
+      const temp = document.createElement('canvas');
+      temp.width = imgData.width;
+      temp.height = imgData.height;
+      const ctx = temp.getContext('2d');
+      if (!ctx) return;
+      ctx.putImageData(imgData, 0, 0);
+      temp.toBlob((blob) => {
+        if (!blob) return;
+        void navigator.clipboard
+          .write([new ClipboardItem({ 'image/png': blob })])
+          .catch(() => {
+            // Host iframe may restrict clipboard-write; internal clipboard still works
+          });
+      }, 'image/png');
+    } catch {
+      // Best-effort system clipboard sync
+    }
+  }
 
   constructor() {
     super('select', 'Selection & Cut', 'crosshair');
@@ -247,6 +277,10 @@ export class SelectionTool extends BaseTool {
       layer.ctx.clearRect(this.selection.x, this.selection.y, this.selection.width, this.selection.height);
       layer.markDirty();
     }
+    SelectionTool.internalClipboardActive = true;
+    if (SelectionTool.clipboardData) {
+      SelectionTool.writeImageDataToSystemClipboard(SelectionTool.clipboardData);
+    }
 
     this.selection = null;
     this.isSelecting = false;
@@ -274,6 +308,97 @@ export class SelectionTool extends BaseTool {
         this.selection.x, this.selection.y, this.selection.width, this.selection.height
       );
     }
+    SelectionTool.internalClipboardActive = true;
+    if (SelectionTool.clipboardData) {
+      SelectionTool.writeImageDataToSystemClipboard(SelectionTool.clipboardData);
+    }
+  }
+
+  public getFloatingOverlay(): { canvas: HTMLCanvasElement; x: number; y: number } | null {
+    if (!this.floatingCanvas || !this.selection) return null;
+    return {
+      canvas: this.floatingCanvas,
+      x: this.selection.x,
+      y: this.selection.y,
+    };
+  }
+
+  public selectRegion(engine: CanvasEngine, rect: SelectionRect): void {
+    if (this.floatingCanvas) {
+      this.commitFloating(engine);
+    }
+    this.activeEngine = engine;
+    this.isSelecting = false;
+    this.isMoving = false;
+    this.startPt = null;
+    this.moveStartPt = null;
+    this.selection = {
+      x: Math.round(rect.x),
+      y: Math.round(rect.y),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+    if (this.selection.width >= 2 && this.selection.height >= 2) {
+      this.startMarchingAnts(engine);
+    } else {
+      this.selection = null;
+      this.stopMarchingAnts();
+    }
+    engine.notifySelectionChange(this.selection);
+    engine.renderOverlay();
+  }
+
+  public hasFloatingSelection(): boolean {
+    return Boolean(this.floatingCanvas);
+  }
+
+  public cancelFloating(engine: CanvasEngine): void {
+    this.floatingCanvas = null;
+    this.floatingPos = null;
+    this.selection = null;
+    this.isSelecting = false;
+    this.isMoving = false;
+    this.startPt = null;
+    this.moveStartPt = null;
+    this.stopMarchingAnts();
+    engine.notifySelectionChange(null);
+    engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
+  }
+
+  public pasteCanvas(
+    engine: CanvasEngine,
+    floating: HTMLCanvasElement,
+    pasteX?: number,
+    pasteY?: number
+  ): boolean {
+    const layer = this.getWritableActiveLayer(engine);
+    if (!layer) return false;
+
+    this.deselect(engine);
+
+    const x =
+      pasteX !== undefined
+        ? Math.round(pasteX)
+        : Math.max(0, Math.min(20, engine.width - floating.width));
+    const y =
+      pasteY !== undefined
+        ? Math.round(pasteY)
+        : Math.max(0, Math.min(20, engine.height - floating.height));
+
+    this.activeEngine = engine;
+    this.floatingCanvas = floating;
+    this.floatingPos = { x, y };
+    this.selection = {
+      x,
+      y,
+      width: floating.width,
+      height: floating.height,
+    };
+
+    this.startMarchingAnts(engine);
+    engine.notifySelectionChange(this.selection);
+    engine.renderOverlay();
+    return true;
   }
 
   public paste(engine: CanvasEngine): void {
@@ -281,9 +406,6 @@ export class SelectionTool extends BaseTool {
     if (!clip) return;
     const layer = this.getWritableActiveLayer(engine);
     if (!layer) return;
-
-    // Commit any existing floating selection without creating a duplicate history entry if nothing was floating
-    this.deselect(engine);
 
     const floating = document.createElement('canvas');
     floating.width = clip.width;
@@ -294,21 +416,7 @@ export class SelectionTool extends BaseTool {
     }
     fCtx.putImageData(clip, 0, 0);
 
-    const pasteX = Math.max(0, Math.min(20, engine.width - clip.width));
-    const pasteY = Math.max(0, Math.min(20, engine.height - clip.height));
-
-    this.floatingCanvas = floating;
-    this.floatingPos = { x: pasteX, y: pasteY };
-    this.selection = {
-      x: pasteX,
-      y: pasteY,
-      width: clip.width,
-      height: clip.height
-    };
-
-    this.startMarchingAnts(engine);
-    engine.notifySelectionChange(this.selection);
-    engine.renderOverlay();
+    this.pasteCanvas(engine, floating);
   }
 
   public deleteSelection(engine: CanvasEngine): void {

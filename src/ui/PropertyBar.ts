@@ -28,6 +28,7 @@ export class PropertyBar {
   private engine: CanvasEngine;
   private container: HTMLElement;
   private onToggleAiRefine: (() => boolean) | null = null;
+  private onPasteTrigger: (() => void | Promise<void>) | null = null;
 
   private sizeLabel: HTMLElement | null = null;
   private sizeSlider: HTMLInputElement | null = null;
@@ -42,11 +43,15 @@ export class PropertyBar {
   constructor(
     engine: CanvasEngine,
     container: HTMLElement,
-    options: { onToggleAiRefine?: () => boolean } = {}
+    options: {
+      onToggleAiRefine?: () => boolean;
+      onPasteTrigger?: () => void | Promise<void>;
+    } = {}
   ) {
     this.engine = engine;
     this.container = container;
     this.onToggleAiRefine = options.onToggleAiRefine ?? null;
+    this.onPasteTrigger = options.onPasteTrigger ?? null;
 
     this.render();
     this.bindEvents();
@@ -197,7 +202,9 @@ export class PropertyBar {
       }
     });
     this.container.querySelector('#prop-sel-paste')?.addEventListener('click', () => {
-      if (this.engine.activeTool instanceof SelectionTool) {
+      if (this.onPasteTrigger) {
+        void this.onPasteTrigger();
+      } else if (this.engine.activeTool instanceof SelectionTool) {
         this.engine.activeTool.paste(this.engine);
       }
     });

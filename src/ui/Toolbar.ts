@@ -226,8 +226,7 @@ export class Toolbar {
     window.addEventListener('keydown', (e: KeyboardEvent) => {
       if (shouldIgnoreCanvasShortcut(e)) return;
 
-      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
-      const isCmdOrCtrl = isMac ? e.metaKey : e.ctrlKey;
+      const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
       const key = e.key.toLowerCase();
 
       if (isCmdOrCtrl) {
@@ -248,10 +247,9 @@ export class Toolbar {
         } else if (key === 'c' && this.engine.activeTool instanceof SelectionTool) {
           e.preventDefault();
           this.engine.activeTool.copy(this.engine);
-        } else if (key === 'v' && this.engine.activeTool instanceof SelectionTool) {
-          e.preventDefault();
-          this.engine.activeTool.paste(this.engine);
         }
+        // Note: Do NOT preventDefault on 'v' here — let the native browser `paste`
+        // event fire so `ClipboardEvent.clipboardData` delivers OS clipboard images.
         return;
       }
 

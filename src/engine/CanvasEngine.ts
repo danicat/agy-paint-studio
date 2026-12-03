@@ -211,6 +211,14 @@ export class CanvasEngine {
     return this.activeTool;
   }
 
+  public getTool(id: string): BaseTool | undefined {
+    return this.tools.get(id);
+  }
+
+  public syncCanvasDimensions(): void {
+    this.updateCanvasSizes();
+  }
+
   private setupDOM(): void {
     this.container.innerHTML = '';
     this.container.classList.add('canvas-viewport-container');
@@ -247,14 +255,11 @@ export class CanvasEngine {
 
   public initDefaultDocument(): void {
     this.layers = [];
-    const bgLayer = new Layer(this.width, this.height, 'Background');
-    bgLayer.fill('#FFFFFF');
-    this.layers.push(bgLayer);
+    const baseLayer = new Layer(this.width, this.height, 'Layer 1');
+    baseLayer.fill('#FFFFFF');
+    this.layers.push(baseLayer);
 
-    const drawLayer = new Layer(this.width, this.height, 'Layer 1');
-    this.layers.push(drawLayer);
-
-    this.activeLayerIndex = 1;
+    this.activeLayerIndex = 0;
     this.history.clear();
     this.commitHistory();
     this.render();
@@ -336,6 +341,33 @@ export class CanvasEngine {
     const newLayer = new Layer(this.width, this.height, layerName);
     this.layers.splice(this.activeLayerIndex + 1, 0, newLayer);
     this.activeLayerIndex = this.activeLayerIndex + 1;
+
+    this.render();
+    this.commitHistory();
+    return newLayer;
+  }
+
+  public addLayerWithImage(
+    name: string,
+    img: CanvasImageSource,
+    options: { atTop?: boolean; stretchToCanvas?: boolean } = {}
+  ): Layer {
+    if (this.activeTool instanceof SelectionTool) {
+      this.activeTool.deselect(this);
+    }
+    const newLayer = new Layer(this.width, this.height, name);
+    if (options.stretchToCanvas) {
+      newLayer.ctx.drawImage(img, 0, 0, this.width, this.height);
+    } else {
+      newLayer.ctx.drawImage(img, 0, 0);
+    }
+    newLayer.markDirty();
+
+    const insertIdx = options.atTop
+      ? this.layers.length
+      : Math.min(this.layers.length, this.activeLayerIndex + 1);
+    this.layers.splice(insertIdx, 0, newLayer);
+    this.activeLayerIndex = insertIdx;
 
     this.render();
     this.commitHistory();
@@ -470,13 +502,22 @@ export class CanvasEngine {
     this.applyTransform();
   }
 
-  private compositeLayersTo(ctx: CanvasRenderingContext2D): void {
-    for (const layer of this.layers) {
+  private compositeLayersTo(ctx: CanvasRenderingContext2D, includeFloating = false): void {
+    const floating =
+      includeFloating && this.activeTool instanceof SelectionTool
+        ? this.activeTool.getFloatingOverlay()
+        : null;
+
+    for (let i = 0; i < this.layers.length; i++) {
+      const layer = this.layers[i];
       if (!layer.visible) continue;
       ctx.save();
       ctx.globalAlpha = Math.min(1.0, Math.max(0.0, layer.opacity));
       ctx.globalCompositeOperation = layer.blendMode;
       ctx.drawImage(layer.canvas, 0, 0);
+      if (floating && i === this.activeLayerIndex) {
+        ctx.drawImage(floating.canvas, floating.x, floating.y);
+      }
       ctx.restore();
     }
   }
@@ -484,7 +525,7 @@ export class CanvasEngine {
   public render(): void {
     // Clear display canvas (checkerboard is rendered via CSS on .canvas-main)
     this.displayCtx.clearRect(0, 0, this.width, this.height);
-    this.compositeLayersTo(this.displayCtx);
+    this.compositeLayersTo(this.displayCtx, false);
     this.renderOverlay();
   }
 
@@ -502,7 +543,7 @@ export class CanvasEngine {
     const ctx = comp.getContext('2d');
     if (!ctx) throw new Error('Failed to create composite context');
 
-    this.compositeLayersTo(ctx);
+    this.compositeLayersTo(ctx, true);
     return comp;
   }
 
@@ -514,6 +555,14 @@ export class CanvasEngine {
   }
 
   public undo(): void {
+    if (this.activeTool instanceof SelectionTool && this.activeTool.hasFloatingSelection()) {
+      this.activeTool.cancelFloating(this);
+      const current = this.history.history[this.history.currentIndex];
+      if (current) {
+        this.restoreHistoryState(current);
+      }
+      return;
+    }
     const state = this.history.undo();
     if (state) {
       this.restoreHistoryState(state);
@@ -530,8 +579,11 @@ export class CanvasEngine {
   private restoreHistoryState(state: HistoryState): void {
     this.activeTool?.deactivate(this);
 
+    const prevWidth = this.width;
+    const prevHeight = this.height;
     const targetWidth = state.layers[0]?.canvas.width ?? state.width;
     const targetHeight = state.layers[0]?.canvas.height ?? state.height;
+    const sizeChanged = prevWidth !== targetWidth || prevHeight !== targetHeight;
     this.width = targetWidth;
     this.height = targetHeight;
     this.activeLayerIndex = Math.max(0, Math.min(state.activeLayerIndex, state.layers.length - 1));
@@ -557,6 +609,9 @@ export class CanvasEngine {
     });
 
     this.updateCanvasSizes();
+    if (sizeChanged) {
+      this.fitToViewport();
+    }
     this.render();
     this.notifyLayerChange();
     this.notifyHistoryChange();

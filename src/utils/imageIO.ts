@@ -127,18 +127,17 @@ export async function loadBlobOrFileIntoEngine(
     );
 
     if (options.asNewLayer) {
-      const layer = engine.addLayer(displayName);
-      layer.ctx.drawImage(img, 0, 0);
-      engine.render();
-      engine.commitHistory();
+      engine.addLayerWithImage(displayName, img, { atTop: false });
     } else {
       engine.resizeDocument(img.naturalWidth, img.naturalHeight);
       engine.initDefaultDocument();
       const active = engine.getActiveLayer();
       if (active) {
         active.ctx.drawImage(img, 0, 0);
-        engine.render();
+        active.markDirty();
+        engine.history.clear();
         engine.commitHistory();
+        engine.render();
       }
       if (options.fitToViewport) {
         engine.fitToViewport();

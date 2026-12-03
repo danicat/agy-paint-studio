@@ -141,10 +141,10 @@ export function mountAiRefineBar(
       );
 
       const labelSource = prompt || presetOverride || 'Refine';
-      const newLayer = engine.addLayer(`AI: ${labelSource.substring(0, 24)}`);
-      newLayer.ctx.drawImage(img, 0, 0, engine.width, engine.height);
-      engine.render();
-      engine.commitHistory();
+      engine.addLayerWithImage(`AI: ${labelSource.substring(0, 24)}`, img, {
+        atTop: true,
+        stretchToCanvas: true,
+      });
       promptInput.value = '';
       NotificationManager.success('AI refinement added as a new layer.');
     } catch (err: unknown) {

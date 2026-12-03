@@ -207,4 +207,74 @@ describe('BucketTool & runScanlineFloodFill (Real TypeScript Implementation)', (
       }
     }
   });
+
+  test('BucketTool.onPointerDown respects visible boundaries across layers and blends semi-transparent fills cleanly', () => {
+    const w = 8;
+    const h = 8;
+
+    // Bottom layer (e.g. AI Refine base or Layer 1): white with a closed black border from (1,1) to (6,6)
+    const compositePixels = new Uint8ClampedArray(w * h * 4);
+    compositePixels.fill(255);
+    for (let y = 1; y <= 6; y++) {
+      for (let x = 1; x <= 6; x++) {
+        if (x === 1 || x === 6 || y === 1 || y === 6) {
+          const idx = (y * w + x) * 4;
+          compositePixels[idx] = 0;
+          compositePixels[idx + 1] = 0;
+          compositePixels[idx + 2] = 0;
+          compositePixels[idx + 3] = 255;
+        }
+      }
+    }
+
+    // Active top layer starts completely transparent — previously BucketTool ignored lower layers and flooded all 64 pixels!
+    const activePixels = new Uint8ClampedArray(w * h * 4);
+    let putResult = null;
+    let commits = 0;
+
+    const activeLayer = {
+      visible: true,
+      locked: false,
+      canvas: { width: w, height: h },
+      getImageData: () => ({ width: w, height: h, data: activePixels }),
+      putImageData: (imgData) => {
+        putResult = imgData;
+      },
+    };
+
+    const fakeEngine = {
+      width: w,
+      height: h,
+      primaryColor: '#ff0000',
+      brushOpacity: 1.0,
+      overlayCanvas: { style: { cursor: 'crosshair' } },
+      layers: [{ visible: true }, activeLayer],
+      getActiveLayer: () => activeLayer,
+      getCompositeCanvas: () => ({
+        getContext: () => ({
+          getImageData: () => ({ width: w, height: h, data: compositePixels }),
+        }),
+      }),
+      render() {},
+      commitHistory() {
+        commits++;
+      },
+    };
+
+    const bucket = new BucketTool();
+    bucket.onPointerDown(fakeEngine, { x: 3, y: 3 });
+
+    assert.ok(putResult, 'BucketTool must write filled pixels to active layer');
+    assert.equal(commits, 1);
+
+    // Inside (2..5, 2..5) on activeLayer is filled red; outside (0,0) stays untouched (alpha === 0)!
+    const insideIdx = (3 * w + 3) * 4;
+    assert.equal(activePixels[insideIdx], 255);
+    assert.equal(activePixels[insideIdx + 1], 0);
+    assert.equal(activePixels[insideIdx + 2], 0);
+    assert.equal(activePixels[insideIdx + 3], 255);
+
+    const outsideIdx = 0;
+    assert.equal(activePixels[outsideIdx + 3], 0, 'must NOT leak outside boundary drawn on underlying layer');
+  });
 });

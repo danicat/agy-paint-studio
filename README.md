@@ -85,7 +85,9 @@ export GOOGLE_CLOUD_LOCATION="global"
 | `R` | Toggle Local Gemini Refine strip |
 | `X` | Swap foreground and background colors |
 | `[` / `]` | Decrease / increase active tool size |
-| `⌘Z` / `⇧⌘Z` | Undo / Redo |
+| `⌘Z` / `⇧⌘Z` | Undo / Redo (`Ctrl+Z` / `Ctrl+Y` also work) |
+| `⌘V` / `Ctrl+V` | Paste onto active layer (or drag and drop onto canvas) |
+| `⇧⌘V` / `Ctrl+Shift+V` | Paste image or selection as a new layer |
 | `⌘N` / `⌘O` | Canvas size & new blank canvas / Open file |
 | `⌘S` / `⇧⌘E` | Save PSD / Export image |
 | `⌘,` | Open Settings |

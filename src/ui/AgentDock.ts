@@ -155,9 +155,7 @@ export class AgentDock {
     });
 
     this.inputEl?.addEventListener('keydown', (e: KeyboardEvent) => {
-      const isMac =
-        typeof navigator !== 'undefined' && navigator.platform.toUpperCase().includes('MAC');
-      const isMod = isMac ? e.metaKey : e.ctrlKey;
+      const isMod = (e.metaKey || e.ctrlKey) && !e.altKey;
       if (isMod && e.key === 'Enter') {
         e.preventDefault();
         if (isImeComposing(e)) return;

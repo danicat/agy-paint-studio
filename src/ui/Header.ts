@@ -496,10 +496,9 @@ export class Header {
     };
 
     window.addEventListener('keydown', (e: KeyboardEvent) => {
-      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
-      const isCmdOrCtrl = isMac ? e.metaKey : e.ctrlKey;
+      const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
 
-      // Cmd+, opens Settings even if focus is on a toolbar button (unless typing inside an input)
+      // Cmd/Ctrl+, opens Settings even if focus is on a toolbar button (unless typing inside an input)
       if (isCmdOrCtrl && e.key === ',') {
         if (!shouldIgnoreCanvasShortcut(e)) {
           e.preventDefault();
