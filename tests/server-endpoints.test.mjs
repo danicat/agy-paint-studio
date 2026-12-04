@@ -19,12 +19,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { createPaintStudioMcpServer, shouldQueryListRoots } from '../server/index.mjs';
+import { createPaintStudioMcpServer } from '../server/index.mjs';
 import { isBlockedSystemPath } from '../server/lib/storage.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,15 +36,7 @@ const MINIMAL_PNG = Buffer.from(
   'base64'
 );
 
-describe('SEP-2577 ListRoots Guard & Cross-Platform System Path Blocking', () => {
-  test('allows ListRoots before 2026-07-28 and skips on or after 2026-07-28', () => {
-    assert.equal(shouldQueryListRoots(''), true);
-    assert.equal(shouldQueryListRoots('2025-11-25'), true);
-    assert.equal(shouldQueryListRoots('2026-07-27'), true);
-    assert.equal(shouldQueryListRoots('2026-07-28'), false);
-    assert.equal(shouldQueryListRoots('2026-10-01'), false);
-  });
-
+describe('Cross-Platform System Path Blocking', () => {
   test('isBlockedSystemPath blocks POSIX, case-insensitive, credential, and Windows system paths', () => {
     for (const blocked of [
       '/',
@@ -186,15 +177,10 @@ describe('Paint Studio MCP App Server & Loopback Binary Transfer Integration Tes
     fs.symlinkSync(path.join(outsideDir, 'outside.png'), path.join(workspaceRoot, 'escape-link.png'));
     fs.symlinkSync(path.join(workspaceRoot, 'notes.txt'), path.join(workspaceRoot, 'nonimage-link.png'));
 
-    // Include projectRoot in ListRoots to prove plugin's own dir is NOT blacklisted
-    testRoots = [
-      { uri: pathToFileURL(workspaceRoot).href, name: 'Test Workspace' },
-      { uri: pathToFileURL(projectRoot).href, name: 'Plugin Repo' },
-    ];
-
     const serverEntry = path.join(projectRoot, 'dist', 'server.mjs');
     assert.ok(fs.existsSync(serverEntry), `dist/server.mjs must exist before running tests (${serverEntry})`);
 
+    // Configure AGY_PAINT_STUDIO_ALLOWED_ROOTS with workspaceRoot + projectRoot
     transport = new StdioClientTransport({
       command: process.execPath,
       args: [serverEntry, `--data-dir=${dataDir}`],
@@ -202,18 +188,15 @@ describe('Paint Studio MCP App Server & Loopback Binary Transfer Integration Tes
       env: {
         ...process.env,
         NODE_ENV: 'production',
+        AGY_PAINT_STUDIO_ALLOWED_ROOTS: `${workspaceRoot}${path.delimiter}${projectRoot}`,
       },
       stderr: 'pipe',
     });
 
     client = new Client(
       { name: 'paint-studio-test-host', version: '1.0.0' },
-      { capabilities: { roots: { listChanged: true } } }
+      { capabilities: {} }
     );
-
-    client.setRequestHandler(ListRootsRequestSchema, async () => ({
-      roots: testRoots,
-    }));
 
     await client.connect(transport);
   });

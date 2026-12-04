@@ -41,6 +41,7 @@ import {
   expandInputPath,
   isBlockedSystemPath,
   listBrowseDirectory,
+  parseEnvAllowedRoots,
   parseFileUriOrPath,
   resolveDataDir,
   validateTargetPath,
@@ -52,18 +53,6 @@ const pluginRoot = path.resolve(__dirname, '..');
 
 export const APP_URI = 'ui://paint-studio/app.html';
 export const MAX_UI_HTML_BYTES = 10 * 1024 * 1024;
-export const SEP_2577_LIST_ROOTS_REMOVAL_VERSION = '2026-07-28';
-
-/**
- * SEP-2577 guard: skip MCP `roots/list` when the negotiated protocol version
- * is >= 2026-07-28 (where ListRoots is deprecated/removed).
- */
-export function shouldQueryListRoots(protocolVersion) {
-  if (typeof protocolVersion !== 'string' || !protocolVersion.trim()) {
-    return true;
-  }
-  return protocolVersion.trim() < SEP_2577_LIST_ROOTS_REMOVAL_VERSION;
-}
 
 function resolvePluginVersion() {
   try {
@@ -74,7 +63,7 @@ function resolvePluginVersion() {
   } catch {
     // Use default version when bundled outside package root
   }
-  return '0.5.0';
+  return '0.6.0';
 }
 
 function resolveAppHtmlPath(explicitPath, argv = process.argv.slice(2), env = process.env) {
@@ -130,8 +119,6 @@ export async function createPaintStudioMcpServer(options = {}) {
   const htmlPath = resolveAppHtmlPath(options.appHtmlPath);
 
   let currentWorkspaceDir = null;
-  let discoveredClientRoots = [];
-  let negotiatedProtocolVersion = '';
   const explicitWorkspaceRoots = new Set();
 
   function computeAllowedRoots() {
@@ -140,7 +127,6 @@ export async function createPaintStudioMcpServer(options = {}) {
       dataDir,
       stagedDir: stagedStore.stagedDir,
       workspaceRoots: [
-        ...discoveredClientRoots,
         ...(prefs.lastWorkspace && !isBlockedSystemPath(prefs.lastWorkspace, { rejectBareHome: true })
           ? [prefs.lastWorkspace]
           : []),
@@ -163,21 +149,10 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
-  // Capture negotiated protocol version for SEP-2577 ListRoots guard
-  const origOnInitialize = mcpServer.server._oninitialize.bind(mcpServer.server);
-  mcpServer.server._oninitialize = async (request) => {
-    const result = await origOnInitialize(request);
-    negotiatedProtocolVersion =
-      result?.protocolVersion || request?.params?.protocolVersion || '';
-    return result;
-  };
-
   mcpServer.server.oninitialized = () => {
     const uiCap = getUiCapability(mcpServer.server.getClientCapabilities());
     const supportsMcpAppUi = Boolean(uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
-    logger.info(
-      `MCP client initialized (protocolVersion=${negotiatedProtocolVersion || 'unknown'}, mcpAppsUi=${supportsMcpAppUi})`
-    );
+    logger.info(`MCP client initialized (mcpAppsUi=${supportsMcpAppUi})`);
   };
 
   const loopback = await startLoopbackServer({
@@ -212,6 +187,7 @@ export async function createPaintStudioMcpServer(options = {}) {
 
   async function resolveWorkspaceContext(explicitWorkspaceDir) {
     const prefs = prefsStore.read();
+    const envRoots = parseEnvAllowedRoots();
 
     // 1. Explicit workspaceDir input
     if (typeof explicitWorkspaceDir === 'string' && explicitWorkspaceDir.trim()) {
@@ -232,73 +208,65 @@ export async function createPaintStudioMcpServer(options = {}) {
           403
         );
       }
+      if (envRoots.length > 0) {
+        const { isWithinAllowedRoot } = computeAllowedRoots();
+        if (!isWithinAllowedRoot(realDir)) {
+          throw createAppError(
+            `Access denied: workspace directory "${realDir}" is outside AGY_PAINT_STUDIO_ALLOWED_ROOTS.`,
+            403
+          );
+        }
+      }
       currentWorkspaceDir = realDir;
       explicitWorkspaceRoots.add(realDir);
       prefsStore.update({ lastWorkspace: realDir });
       return {
         workspaceDir: realDir,
-        workspaceRoots: Array.from(new Set([realDir, ...discoveredClientRoots])),
+        workspaceRoots: Array.from(new Set([realDir, ...envRoots])),
         preferences: prefsStore.read(),
       };
     }
 
-    // 2. MCP client ListRoots (if advertised and protocol version < SEP-2577 removal)
-    const clientCaps = mcpServer.server.getClientCapabilities();
-    if (clientCaps?.roots && mcpServer.isConnected()) {
-      if (!shouldQueryListRoots(negotiatedProtocolVersion)) {
-        logger.info(
-          `Skipping ListRoots under SEP-2577 guard (protocolVersion=${negotiatedProtocolVersion})`
-        );
-      } else {
-        try {
-          const rootsResult = await mcpServer.server.listRoots();
-          const validRoots = [];
-          for (const root of rootsResult?.roots || []) {
-            const parsed = parseFileUriOrPath(root?.uri);
-            if (
-              parsed &&
-              !isBlockedSystemPath(parsed, { rejectBareHome: true }) &&
-              fs.existsSync(parsed) &&
-              fs.statSync(parsed).isDirectory()
-            ) {
-              validRoots.push(parsed);
-            }
-          }
-          discoveredClientRoots = Array.from(new Set(validRoots));
-          if (discoveredClientRoots.length > 0) {
-            currentWorkspaceDir = discoveredClientRoots[0];
-            prefsStore.update({ lastWorkspace: currentWorkspaceDir });
-            return {
-              workspaceDir: currentWorkspaceDir,
-              workspaceRoots: discoveredClientRoots,
-              preferences: prefsStore.read(),
-            };
-          }
-        } catch (err) {
-          logger.warn('Failed to query MCP client ListRoots', err);
-        }
-      }
-    }
-
-    // 3. Persisted lastWorkspace in ${PLUGIN_DATA}
+    // 2. Persisted lastWorkspace in ${PLUGIN_DATA} (when allowed)
     if (
       prefs.lastWorkspace &&
       !isBlockedSystemPath(prefs.lastWorkspace, { rejectBareHome: true }) &&
       fs.existsSync(prefs.lastWorkspace) &&
       fs.statSync(prefs.lastWorkspace).isDirectory()
     ) {
-      currentWorkspaceDir = prefs.lastWorkspace;
-      return {
-        workspaceDir: currentWorkspaceDir,
-        workspaceRoots: discoveredClientRoots,
-        preferences: prefs,
-      };
+      const realLast = fs.realpathSync(prefs.lastWorkspace);
+      const { isWithinAllowedRoot } = computeAllowedRoots();
+      if (envRoots.length === 0 || isWithinAllowedRoot(realLast)) {
+        currentWorkspaceDir = realLast;
+        return {
+          workspaceDir: currentWorkspaceDir,
+          workspaceRoots: envRoots,
+          preferences: prefs,
+        };
+      }
+    }
+
+    // 3. Configured AGY_PAINT_STUDIO_ALLOWED_ROOTS env var (first existing directory)
+    for (const root of envRoots) {
+      if (fs.existsSync(root) && fs.statSync(root).isDirectory()) {
+        const realRoot = fs.realpathSync(root);
+        if (isBlockedSystemPath(realRoot, { rejectBareHome: true })) {
+          continue;
+        }
+        currentWorkspaceDir = root;
+        prefsStore.update({ lastWorkspace: root });
+        return {
+          workspaceDir: root,
+          workspaceRoots: envRoots,
+          preferences: prefsStore.read(),
+        };
+      }
     }
 
     // 4. No workspace resolved yet; UI presents clean picker
     return {
       workspaceDir: null,
-      workspaceRoots: discoveredClientRoots,
+      workspaceRoots: envRoots,
       preferences: prefs,
     };
   }

@@ -234,6 +234,22 @@ export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, hom
   return false;
 }
 
+export const ENV_ALLOWED_ROOTS = 'AGY_PAINT_STUDIO_ALLOWED_ROOTS';
+
+export function parseEnvAllowedRoots(env = process.env) {
+  const raw = typeof env?.[ENV_ALLOWED_ROOTS] === 'string' ? env[ENV_ALLOWED_ROOTS].trim() : '';
+  if (!raw) return [];
+  const out = [];
+  for (const entry of raw.split(path.delimiter)) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const parsed = parseFileUriOrPath(trimmed) || path.resolve(expandInputPath(trimmed));
+    if (!parsed || isBlockedSystemPath(parsed, { rejectBareHome: true })) continue;
+    out.push(parsed);
+  }
+  return Array.from(new Set(out));
+}
+
 export function buildAllowedFilesystemRoots({
   dataDir = null,
   stagedDir = null,
@@ -248,10 +264,16 @@ export function buildAllowedFilesystemRoots({
       return;
     }
     const resolved = path.resolve(dirPath);
+    if (isBlockedSystemPath(resolved, { rejectBareHome: true })) {
+      return;
+    }
     roots.add(resolved);
     try {
       if (fs.existsSync(resolved)) {
-        roots.add(fs.realpathSync(resolved));
+        const real = fs.realpathSync(resolved);
+        if (!isBlockedSystemPath(real, { rejectBareHome: true })) {
+          roots.add(real);
+        }
       }
     } catch {
       // Ignore unresolvable realpath; lexical resolved path remains
@@ -260,17 +282,25 @@ export function buildAllowedFilesystemRoots({
 
   if (dataDir) addRoot(dataDir);
   if (stagedDir) addRoot(stagedDir);
-  if (process.env.WORKSPACE_ROOT) {
-    addRoot(process.env.WORKSPACE_ROOT);
-  }
-  if (workspaceDir) {
-    addRoot(workspaceDir);
-  }
-  for (const root of workspaceRoots) {
-    addRoot(root);
-  }
-  for (const root of explicitRoots) {
-    addRoot(root);
+
+  const envAllowedRoots = parseEnvAllowedRoots();
+  if (envAllowedRoots.length > 0) {
+    for (const root of envAllowedRoots) {
+      addRoot(root);
+    }
+  } else {
+    if (process.env.WORKSPACE_ROOT) {
+      addRoot(process.env.WORKSPACE_ROOT);
+    }
+    if (workspaceDir) {
+      addRoot(workspaceDir);
+    }
+    for (const root of workspaceRoots) {
+      addRoot(root);
+    }
+    for (const root of explicitRoots) {
+      addRoot(root);
+    }
   }
 
   const allowedFiles = new Set();
