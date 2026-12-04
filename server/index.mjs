@@ -55,15 +55,17 @@ export const APP_URI = 'ui://paint-studio/app.html';
 export const MAX_UI_HTML_BYTES = 10 * 1024 * 1024;
 
 function resolvePluginVersion() {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf-8'));
-    if (typeof pkg.version === 'string' && pkg.version.trim()) {
-      return pkg.version.trim();
+  for (const filename of ['plugin.json', 'package.json']) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(pluginRoot, filename), 'utf-8'));
+      if (typeof meta.version === 'string' && meta.version.trim()) {
+        return meta.version.trim();
+      }
+    } catch {
+      // Try next manifest
     }
-  } catch {
-    // Use default version when bundled outside package root
   }
-  return '0.6.0';
+  return '0.0.0-dev';
 }
 
 function resolveAppHtmlPath(explicitPath, argv = process.argv.slice(2), env = process.env) {

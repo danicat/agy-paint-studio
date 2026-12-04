@@ -307,8 +307,11 @@ const isStrictAppMode = Boolean(
       ?.NODE_ENV === 'test'
 );
 
+declare const __APP_VERSION__: string | undefined;
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0-dev';
+
 export const mcpApp = new App(
-  { name: 'Paint Studio', version: '0.6.0' },
+  { name: 'Paint Studio', version: APP_VERSION },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: true, strict: isStrictAppMode }
 );

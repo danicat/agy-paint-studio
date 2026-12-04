@@ -1,0 +1,73 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build UI and bundled MCP server
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Package plugin archives
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          STAGE="release/agy-paint-studio_${VER}"
+          mkdir -p "${STAGE}"
+          cp plugin.json mcp_config.json README.md LICENSE "${STAGE}/"
+          cp -R dist assets "${STAGE}/"
+          tar -czf "release/agy-paint-studio_${VER}.tar.gz" -C "${STAGE}" .
+          (cd "${STAGE}" && zip -rq "../agy-paint-studio_${VER}.zip" .)
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          gh release create "${TAG}" \
+            "release/agy-paint-studio_${VER}.tar.gz" \
+            "release/agy-paint-studio_${VER}.zip" \
+            --title "${TAG}" \
+            --generate-notes

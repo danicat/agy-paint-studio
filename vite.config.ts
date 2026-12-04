@@ -14,11 +14,18 @@
  * limitations under the License.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
+const pluginMeta = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'plugin.json'), 'utf-8'));
+
 export default defineConfig({
   root: '.',
+  define: {
+    __APP_VERSION__: JSON.stringify(pluginMeta.version || '0.0.0-dev'),
+  },
   plugins: [viteSingleFile()],
   build: {
     outDir: 'dist',
