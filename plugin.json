@@ -1,7 +1,7 @@
 {
   "name": "agy-paint-studio",
   "displayName": "Paint Studio",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement MCP App for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
