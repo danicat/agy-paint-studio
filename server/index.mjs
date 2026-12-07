@@ -404,6 +404,24 @@ export async function createPaintStudioMcpServer(options = {}) {
               ? path.resolve(ws.workspaceDir, expanded)
               : path.resolve(expanded);
 
+          // When AGY_PAINT_STUDIO_ALLOWED_ROOTS is unset, authorize the parent directory
+          // of an explicitly requested absolute file (such as an Antigravity git worktree)
+          // unless it is a protected system directory or bare $HOME.
+          if (parseEnvAllowedRoots().length === 0 && path.isAbsolute(expanded)) {
+            const fileParent = path.dirname(resolvedFile);
+            if (!isBlockedSystemPath(fileParent, { rejectBareHome: true })) {
+              if (fs.existsSync(fileParent) && fs.statSync(fileParent).isDirectory()) {
+                const realParent = fs.realpathSync(fileParent);
+                if (!isBlockedSystemPath(realParent, { rejectBareHome: true })) {
+                  explicitWorkspaceRoots.add(fileParent);
+                  explicitWorkspaceRoots.add(realParent);
+                }
+              } else {
+                explicitWorkspaceRoots.add(fileParent);
+              }
+            }
+          }
+
           const { isWithinAllowedRoot } = computeAllowedRoots();
           const { ext } = validateTargetPath(resolvedFile, isWithinAllowedRoot, {
             allowedExtensions: ALLOWED_READ_EXTENSIONS,
@@ -640,6 +658,13 @@ export async function createPaintStudioMcpServer(options = {}) {
         if (isBlockedSystemPath(realDir, { rejectBareHome: true, homeDir })) {
           throw createAppError(
             `Access denied: resolved directory "${realDir}" cannot be a protected system root or bare home directory.`,
+            403
+          );
+        }
+        const envRoots = parseEnvAllowedRoots();
+        if (envRoots.length > 0 && !computeAllowedRoots().isWithinAllowedRoot(realDir)) {
+          throw createAppError(
+            `Access denied: directory "${realDir}" is outside AGY_PAINT_STUDIO_ALLOWED_ROOTS.`,
             403
           );
         }

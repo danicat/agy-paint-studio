@@ -60,6 +60,13 @@ describe('Cross-Platform System Path Blocking', () => {
     assert.equal(isBlockedSystemPath(os.homedir(), { rejectBareHome: true }), true);
     assert.equal(isBlockedSystemPath(os.homedir(), { rejectBareHome: false }), false);
     assert.equal(isBlockedSystemPath(path.join(os.homedir(), 'projects', 'demo'), { rejectBareHome: true }), false);
+    assert.equal(
+      isBlockedSystemPath(
+        path.join(os.homedir(), '.gemini', 'antigravity', 'worktrees', 'chibiten', 'add_sega_cd_support'),
+        { rejectBareHome: true }
+      ),
+      false
+    );
   });
 });
 
@@ -145,6 +152,67 @@ describe('Paint Studio MCP App In-Process Progress & UI Capability Tests', () =>
       await client.close().catch(() => {});
       await serverCtx.close().catch(() => {});
       fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('open_paint_studio allows Antigravity worktree paths and arbitrary directories when AGY_PAINT_STUDIO_ALLOWED_ROOTS is unset', async () => {
+    const prevAllowedRoots = process.env.AGY_PAINT_STUDIO_ALLOWED_ROOTS;
+    delete process.env.AGY_PAINT_STUDIO_ALLOWED_ROOTS;
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-worktree-test-'));
+    const dataDir = path.join(tempRoot, 'plugin-data');
+    const worktreeDir = path.join(tempRoot, '.gemini', 'antigravity', 'worktrees', 'chibiten', 'add_sega_cd_support');
+    const standaloneDir = path.join(tempRoot, 'arbitrary-project', 'sprites');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(worktreeDir, { recursive: true });
+    fs.mkdirSync(standaloneDir, { recursive: true });
+
+    const worktreeImg = path.join(worktreeDir, 'title.png');
+    const standaloneImg = path.join(standaloneDir, 'hero.png');
+    fs.writeFileSync(worktreeImg, MINIMAL_PNG);
+    fs.writeFileSync(standaloneImg, MINIMAL_PNG);
+
+    const serverCtx = await createPaintStudioMcpServer({ dataDir });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'worktree-test-client', version: '1.0.0' }, { capabilities: {} });
+
+    try {
+      await Promise.all([
+        serverCtx.mcpServer.connect(serverTransport),
+        client.connect(clientTransport),
+      ]);
+
+      // 1. Opening a worktree as workspaceDir succeeds
+      const wsRes = await client.callTool({
+        name: 'open_paint_studio',
+        arguments: { workspaceDir: worktreeDir, file: 'title.png' },
+      });
+      assert.ok(!wsRes.isError, `expected worktree workspaceDir to succeed: ${wsRes.content?.[0]?.text}`);
+      assert.equal(wsRes.structuredContent.workspaceDir, fs.realpathSync(worktreeDir));
+      assert.equal(wsRes.structuredContent.initialFile.name, 'title.png');
+
+      // 2. Opening a standalone file in another arbitrary directory without workspaceDir succeeds
+      const fileRes = await client.callTool({
+        name: 'open_paint_studio',
+        arguments: { file: standaloneImg },
+      });
+      assert.ok(!fileRes.isError, `expected standalone file to succeed: ${fileRes.content?.[0]?.text}`);
+      assert.equal(fileRes.structuredContent.initialFile.name, 'hero.png');
+
+      // 3. Loopback GET /api/file can read the standalone file
+      const stateRes = await client.callTool({ name: 'paint_studio_get_state', arguments: {} });
+      const { openUrl, token } = stateRes.structuredContent.transfer;
+      const resp = await fetch(`${openUrl}?path=${encodeURIComponent(standaloneImg)}`, {
+        headers: { 'X-Paint-Studio-Token': token },
+      });
+      assert.equal(resp.status, 200);
+    } finally {
+      if (prevAllowedRoots !== undefined) {
+        process.env.AGY_PAINT_STUDIO_ALLOWED_ROOTS = prevAllowedRoots;
+      }
+      await client.close().catch(() => {});
+      await serverCtx.close().catch(() => {});
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 });
